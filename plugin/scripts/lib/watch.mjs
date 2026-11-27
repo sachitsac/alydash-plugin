@@ -119,13 +119,21 @@ export function watchStep({ job, nonce, state, now, lastPulseAt, alive = isAlive
 // The pulse's body: the run and the three fields every beat names, and
 // `pulse: true`, on which the desk stamps the run alive and changes nothing
 // else. It asks for no answers, and the desk takes no message on it.
-export function pulseBody(state) {
-  return {
+//
+// ALYDAS-674, S5. And the session's builders, when there are any and the
+// laptop is told it sends them (`hook.mjs` buildersFor): each open one with
+// its transcript's last change, so the desk reads Quiet per builder. The key
+// is left out when there are none, so a pulse with no builders is the pulse
+// it was. Still no `answers` and no `heard`: the builders take no message.
+export function pulseBody(state, builders = null) {
+  const body = {
     run: state.run,
     agent: AGENT,
     statusLine: state.last?.statusLine ?? statusLine(null, Boolean(state.idle)),
     pulse: true,
   };
+  if (Array.isArray(builders) && builders.length > 0) body.builders = builders;
+  return body;
 }
 
 // Whether the desk's answer to a pulse ends the watch: the run has ended, or

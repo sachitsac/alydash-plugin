@@ -1,3 +1,4 @@
+import type { PluginBuilder } from './builders.mjs';
 import type { SessionState } from './session.mjs';
 
 export const WATCH_TICK_MS: number;
@@ -32,10 +33,11 @@ export function watchStep(input: {
   lastPulseAt: number | null;
   alive?: (pid: number) => boolean;
 }): 'exit' | 'pulse' | 'wait';
-export function pulseBody(state: Pick<SessionState, 'run'> & Partial<SessionState>): {
+export function pulseBody(state: Pick<SessionState, 'run'> & Partial<SessionState>, builders?: readonly PluginBuilder[] | null): {
   run: string;
   agent: string;
   statusLine: string;
   pulse: true;
+  builders?: PluginBuilder[];
 };
 export function pulseEnds(reply: { status: number; json: unknown } | null | undefined): boolean;

@@ -1,4 +1,4 @@
-// ALYDAS-18, S4, design §3. The one script behind all five hooks in
+// ALYDAS-18, S4, design §3. The one script behind all the hooks in
 // hooks/hooks.json. The decisions are lib/session.mjs's; this is the I/O:
 //
 //   node hook.mjs               a hook: the event's JSON on stdin, the hook's
@@ -10,7 +10,22 @@
 //                               ALYDAS-263: the session's watcher, one per
 //                               session, which pulses while the Claude Code
 //                               process lives and exits when it is gone
-//                               (lib/watch.mjs)
+//   node hook.mjs --flush FILE [SUBAGENTS]
+//                               ALYDAS-674, S1: two seconds after a
+//                               SubagentStart, one pulse naming the
+//                               session's builders
+//                               (lib/watch.mjs). S2: and after any other
+//                               builder fact; SUBAGENTS is the folder
+//                               Claude Code keeps the session's subagents'
+//                               meta files in, passed here and written in
+//                               no file
+//
+//   node hook.mjs --watch FILE NONCE [SUBAGENTS]
+//                               ALYDAS-674, S5: the watcher's pulse names the
+//                               session's builders, each open one with its
+//                               transcript's last change, read in SUBAGENTS
+//                               (passed here, as to the flush, and written in
+//                               no file)
 //
 // It always exits 0, so a desk that is down never holds up a session. Every
 // error is one line on stderr, and no line it writes carries the token or a
@@ -50,8 +65,8 @@
 
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, linkSync, readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { appendFileSync, existsSync, linkSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { takeDecidedLines } from './connect.mjs';
 import {
@@ -81,10 +96,26 @@ import {
   sendsPrompt,
   switchedOffSentence,
 } from './lib/session.mjs';
+import {
+  BUILDER_ID,
+  BUILDER_TYPE_MAX,
+  buildersDir,
+  buildersField,
+  factsOf,
+  oneLine,
+  readBuilders,
+  settleFailures,
+  subagentsOf,
+  sweepOpen,
+  transcriptActivity,
+  withActivity,
+  writeFacts,
+} from './lib/builders.mjs';
 import { gitFacts, lastReplyText } from './lib/outcome.mjs';
 import { readUsage } from './lib/usage.mjs';
 import {
   WATCH_TICK_MS,
+  isAlive,
   needsWatcher,
   pulseBody,
   pulseEnds,
@@ -246,7 +277,11 @@ async function send(sendFile) {
 // there, so of two hooks at once (parallel tool calls) one starts a watcher
 // and the other leaves. Like the sender's file, it names the desk and the
 // repository and never the token.
-async function ensureWatcher(watchFile, job) {
+//
+// ALYDAS-674, S5. The subagents' folder goes to the watcher in its argv, as
+// to the flush, so its pulse can say when each builder's transcript last
+// changed; no file holds it.
+async function ensureWatcher(watchFile, job, subagents = null) {
   const now = Date.now();
   if (!needsWatcher(readJson(watchFile), now)) return;
   const session = await sessionProcess();
@@ -263,7 +298,7 @@ async function ensureWatcher(watchFile, job) {
   } finally {
     rmSync(temp, { force: true });
   }
-  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--watch', watchFile, nonce], {
+  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--watch', watchFile, nonce, ...(subagents === null ? [] : [subagents])], {
     detached: true,
     stdio: 'ignore',
   });
@@ -280,7 +315,23 @@ async function ensureWatcher(watchFile, job) {
 // tick of the session's process going, of a SessionEnd, or of another watcher
 // taking its place, and takes its watch file with it if the file is still
 // its own.
-async function watch(watchFile, nonce) {
+//
+// ALYDAS-674, S5. Each pulse names the session's builders once the laptop is
+// told it sends them (P3), each open one with its transcript's last change
+// (`buildersFor`), so the desk reads Quiet per builder; and a watcher that
+// replaces a killed one names them all again at its first pulse (c4). The
+// session's builders folder is the state file's neighbour. A watcher's pulse
+// is sent only while a watcher runs, by definition (P2), and a pulse takes no
+// message.
+function watchedBuilders(job, subagents) {
+  if (typeof job?.stateFile !== 'string' || typeof job?.dataDir !== 'string') return null;
+  const sessionId = basename(job.stateFile, '.json');
+  if (!SESSION_ID.test(sessionId)) return null;
+  const told = Number(readJson(join(job.dataDir, TOLD_FILE))?.sends) >= SENDS_VERSION;
+  return buildersFor(dirname(job.stateFile), sessionId, told, { subagents, describe: told && sendsPrompt(process.env) }).builders ?? null;
+}
+
+async function watch(watchFile, nonce, subagents = null) {
   let lastPulseAt = null;
   for (;;) {
     const job = readJson(watchFile);
@@ -293,7 +344,7 @@ async function watch(watchFile, nonce) {
       const { entry } = liveCredential(job.dataDir, job.repo, job.desk);
       // ALYDAS-379, S2. A desk without runs has no run to keep alive.
       if (!entry || !sendsHeartbeat(entry)) break;
-      if (pulseEnds(await post(entry.desk, entry.token, pulseBody(state)))) break;
+      if (pulseEnds(await post(entry.desk, entry.token, pulseBody(state, watchedBuilders(job, subagents))))) break;
       lastPulseAt = Date.now();
     }
     await new Promise((resolve) => setTimeout(resolve, WATCH_TICK_MS));
@@ -327,11 +378,123 @@ function print(output, notices) {
 // next tick on finding its file gone. `sessionId` is held to SESSION_ID by the
 // caller, so each path stays in sessions/. ALYDAS-388 c1 (scope lost), and
 // ALYDAS-388 Gate 8 W2 (credential run out, removed, or its store gone).
+//
+// ALYDAS-674, S1. And its builders' fact files and its flush's claim.
 function forgetSession(dataDir, sessionId) {
   const sessions = join(dataDir, 'sessions');
-  for (const name of [`${sessionId}.json`, `${sessionId}.end.json`, `${sessionId}.watch.json`]) {
+  for (const name of [`${sessionId}.json`, `${sessionId}.end.json`, `${sessionId}.watch.json`, `${sessionId}.flush.json`]) {
     rmSync(join(sessions, name), { force: true });
   }
+  rmSync(buildersDir(sessions, sessionId), { recursive: true, force: true });
+}
+
+// ALYDAS-674, S1. A subagent this session started (the SubagentStart hook):
+// its id, its type and when, written once to its own fact file with `wx`, so
+// a second start of the same agent, or six hooks at once, lose nothing and
+// need no lock. Nothing else of the hook's input is kept: not its prompt, its
+// prompt id or its transcript's path.
+function recordBuilderStart(sessions, sessionId, input, now) {
+  const id = typeof input.agent_id === 'string' ? input.agent_id : '';
+  const type = oneLine(input.agent_type, BUILDER_TYPE_MAX);
+  if (!BUILDER_ID.test(id) || type === null) return false;
+  const dir = join(buildersDir(sessions, sessionId), id);
+  ensurePrivateDir(dir);
+  try {
+    writeFileSync(join(dir, 'start.json'), JSON.stringify({ id, type, at: new Date(now).toISOString() }), { flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    if (error?.code !== 'EEXIST') throw error;
+  }
+  return true;
+}
+
+// The builders a beat names, once the laptop is told it sends them (P3);
+// none (and no key) otherwise, or when the session started none. ALYDAS-674,
+// S2: a failure waiting by its tool use id is matched first, and each
+// builder's description is named only when `describe` (told, and
+// ALYDASH_SEND_PROMPT on), read from its PostToolUse or its meta file in
+// `subagents`.
+function buildersFor(sessions, sessionId, told, { subagents = null, describe = false } = {}) {
+  if (!told) return {};
+  const dir = buildersDir(sessions, sessionId);
+  settleFailures(dir, subagents);
+  // ALYDAS-674, S5. Each open one with its transcript's last change, which
+  // the desk reads Quiet by, on every body that names builders.
+  const list = withActivity(buildersField(readBuilders(dir, { subagents, describe: describe && told })), (id) => transcriptActivity(subagents, id));
+  return list.length === 0 ? {} : { builders: list };
+}
+
+// ALYDAS-674, S2. The fact an event writes about a builder (lib/builders.mjs
+// factsOf), and a flush claimed for it as a start claims one. Answers
+// whether it wrote one.
+function recordBuilderFacts(event, input, { sessions, sessionId, describe }) {
+  const facts = factsOf(event, input, { at: Date.now(), describe });
+  if (facts.length === 0) return false;
+  const dir = buildersDir(sessions, sessionId);
+  ensurePrivateDir(dir);
+  writeFacts(dir, facts);
+  settleFailures(dir, subagentsOf(input.transcript_path));
+  return true;
+}
+
+// ALYDAS-674, S1 (P2). The flush: a detached child the SubagentStart hook
+// starts, so the hook exits at once. Its claim file, made with `wx`, is held
+// by one flush at a time (a claim older than FLUSH_STALE_MS is a flush that
+// died, and is taken over), so six starts at once send one pulse. It waits
+// FLUSH_MS, gives up its claim, and then folds every fact file there is, so
+// a start that landed while it waited is named too.
+const FLUSH_MS = 2_000;
+const FLUSH_STALE_MS = 10_000;
+
+function claimFlush(flushFile, job) {
+  for (let tries = 0; tries < 2; tries += 1) {
+    try {
+      writeFileSync(flushFile, JSON.stringify({ ...job, at: Date.now() }), { flag: 'wx', mode: 0o600 });
+      return true;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      let age = 0;
+      try {
+        age = Date.now() - statSync(flushFile).mtimeMs;
+      } catch {
+        continue;
+      }
+      if (age < FLUSH_STALE_MS) return false;
+      rmSync(flushFile, { force: true });
+    }
+  }
+  return false;
+}
+
+function spawnFlush(flushFile, subagents) {
+  spawn(process.execPath, [fileURLToPath(import.meta.url), '--flush', flushFile, ...(subagents === null ? [] : [subagents])], {
+    detached: true,
+    stdio: 'ignore',
+  }).unref();
+}
+
+// The pulse is sent only when the laptop is told it sends builders and the
+// session's watcher runs (its pid in the watch file is alive): a session with
+// no watcher is between turns that will beat, and its next ordinary beat
+// names the builder. Like the sender, the credential is read again here from
+// the claim's desk and repository, never written down.
+async function flush(flushFile, subagents) {
+  await new Promise((resolve) => setTimeout(resolve, FLUSH_MS));
+  const job = readJson(flushFile);
+  rmSync(flushFile, { force: true });
+  if (!job) return;
+  if (!(Number(readJson(join(job.dataDir, TOLD_FILE))?.sends) >= SENDS_VERSION)) return;
+  const watching = readJson(job.watchFile);
+  if (!isAlive(watching?.watcher)) return;
+  const state = readJson(job.stateFile);
+  // No beat has landed, so the desk has no run to pulse.
+  if (state === null || typeof state !== 'object' || state.lastBeatAt === null || state.lastBeatAt === undefined || state.stopped || state.capped) return;
+  // The hook's environment, which a detached child keeps: no description
+  // with ALYDASH_SEND_PROMPT off.
+  const { builders } = buildersFor(job.sessions, job.sessionId, true, { subagents, describe: sendsPrompt(process.env) });
+  if (!builders) return;
+  const { entry } = liveCredential(job.dataDir, job.repo, job.desk);
+  if (!entry || !sendsHeartbeat(entry)) return;
+  reportRefusal(await post(entry.desk, entry.token, { ...pulseBody(state), builders }));
 }
 
 async function hook(env) {
@@ -447,6 +610,33 @@ async function hook(env) {
   const sendFile = join(sessions, `${sessionId}.end.json`);
   const watchFile = join(sessions, `${sessionId}.watch.json`);
 
+  // ALYDAS-674, S1. A subagent started: its fact file, and a flush that
+  // pulses it two seconds on. No beat and no `decide`: a subagent starting
+  // is no turn of the session's. The fact is kept whatever the laptop was
+  // told; what is sent waits for it (the flush and `buildersFor`).
+  //
+  // ALYDAS-674, S2. A subagent's stop, and an Agent call's failure, the same
+  // way: a fact, a flush, and no `decide`. PostToolUse on Agent (its
+  // description, and whether it runs in the background) and on TaskStop (a
+  // stop) write their fact here and then go on through `decide` as today,
+  // for the tool line. A description is kept only once the laptop is told
+  // and with ALYDASH_SEND_PROMPT on (P3).
+  const subagents = subagentsOf(input.transcript_path);
+  const flushFor = () => {
+    const flushFile = join(sessions, `${sessionId}.flush.json`);
+    if (claimFlush(flushFile, { dataDir, desk: entry.desk, repo, sessions, sessionId, stateFile, watchFile })) spawnFlush(flushFile, subagents);
+  };
+  const describe = told && sendsPrompt(env);
+  if (event === 'SubagentStart' || event === 'SubagentStop' || event === 'PostToolUseFailure') {
+    const recorded = event === 'SubagentStart'
+      ? recordBuilderStart(sessions, sessionId, input, Date.now())
+      : recordBuilderFacts(event, input, { sessions, sessionId, describe });
+    if (recorded) flushFor();
+    print(null, notices);
+    return;
+  }
+  if (event === 'PostToolUse' && recordBuilderFacts(event, input, { sessions, sessionId, describe })) flushFor();
+
   const before = readJson(stateFile);
   // The session's tokens and cost, from its transcript, in its own try: a
   // transcript that cannot be read costs the session its numbers and no more.
@@ -485,6 +675,29 @@ async function hook(env) {
     print(null, notices);
     return;
   }
+  // ALYDAS-674, S5. A SessionStart that starts a new run (`startup`, or a
+  // stopped run resumed) starts it with no builders: what the session's
+  // folder held belongs to the run before, which keeps it on the desk. A
+  // resume that keeps its run keeps them, and its beat names them again
+  // (Gate 8, C2: the open ones closed as `ended`, below).
+  if (event === 'SessionStart' && !(mine !== null && mine.run === state.run)) {
+    rmSync(buildersDir(sessions, sessionId), { recursive: true, force: true });
+    rmSync(join(sessions, `${sessionId}.flush.json`), { force: true });
+  }
+  // ALYDAS-674, S1. Every beat a hook sends names the session's builders,
+  // the SessionEnd beat too, once the laptop is told.
+  // A copy: the state `decide` answered keeps no builders.
+  // ALYDAS-674, S2. The SessionEnd beat closes every builder still open, as
+  // `ended`, after a failure waiting for its builder has found it.
+  // Gate 8 (C2, the lead's pick on Ask d8807a25). A resume (`claude
+  // --resume`) is a new process: a builder the old one left open died with
+  // it, so it is closed the same way before the start's beat names it. A
+  // compact or a clear is the same process, and its builders stay open.
+  if (event === 'SessionEnd' || (event === 'SessionStart' && input?.source === 'resume')) {
+    settleFailures(buildersDir(sessions, sessionId), subagents);
+    sweepOpen(buildersDir(sessions, sessionId), now);
+  }
+  const beat = decided.beat ? { ...decided.beat, ...buildersFor(sessions, sessionId, told, { subagents, describe }) } : null;
 
   const detach = (body, deleteState) => {
     writePrivateJson(sendFile, { dataDir, desk: entry.desk, repo, stateFile, deleteState, body });
@@ -497,18 +710,21 @@ async function hook(env) {
     writePrivateJson(stateFile, state);
     // ALYDAS-263. The watcher leaves at its next tick, on finding no file.
     rmSync(watchFile, { force: true });
-    if (decided.beat) detach(decided.beat, true);
+    if (beat) detach(beat, true);
     else rmSync(stateFile, { force: true });
+    // ALYDAS-674, S1. The ended beat has named them; nothing reads them again.
+    rmSync(buildersDir(sessions, sessionId), { recursive: true, force: true });
+    rmSync(join(sessions, `${sessionId}.flush.json`), { force: true });
     return;
   }
 
   let reply = null;
-  if (decided.beat) {
-    reply = await post(entry.desk, entry.token, decided.beat);
-    const retry = itemRetry(decided.beat, reply);
+  if (beat) {
+    reply = await post(entry.desk, entry.token, beat);
+    const retry = itemRetry(beat, reply);
     if (retry) {
       const again = await post(entry.desk, entry.token, retry);
-      reply = again && { ...again, droppedItem: decided.beat.workItem };
+      reply = again && { ...again, droppedItem: beat.workItem };
     }
     reportRefusal(reply);
     // Gate 8 (W3). A 401 that is not the switch is the desk no longer taking
@@ -531,7 +747,7 @@ async function hook(env) {
   // costs the session nothing but its Idle.
   if (!state.stopped && !state.capped && state.lastBeatAt !== null) {
     try {
-      await ensureWatcher(watchFile, { dataDir, desk: entry.desk, repo, stateFile });
+      await ensureWatcher(watchFile, { dataDir, desk: entry.desk, repo, stateFile }, subagents);
     } catch (error) {
       say(`could not start the session's watcher: ${error instanceof Error ? error.message : 'unknown error'}`);
     }
@@ -541,7 +757,8 @@ async function hook(env) {
 async function main(argv) {
   try {
     if (argv[0] === '--send' && argv[1]) await send(argv[1]);
-    else if (argv[0] === '--watch' && argv[1] && argv[2]) await watch(argv[1], argv[2]);
+    else if (argv[0] === '--watch' && argv[1] && argv[2]) await watch(argv[1], argv[2], argv[3] ?? null);
+    else if (argv[0] === '--flush' && argv[1]) await flush(argv[1], argv[2] ?? null);
     else await hook(process.env);
   } catch (error) {
     say(error instanceof Error ? error.message : 'the hook failed');

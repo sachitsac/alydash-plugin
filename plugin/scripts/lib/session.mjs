@@ -82,10 +82,15 @@
 // ended one sends a blank prompt, and the Stop and the ended beat a blank
 // reply, so a run resumed with prompts off clears what the desk showed.
 
+import { BUILDER_DESCRIPTION_MAX } from './builders.mjs';
 import { restartUsage, usageFigures } from './usage.mjs';
 
 // The events hooks/hooks.json registers, and the only ones hook.mjs answers.
-export const HOOK_EVENTS = Object.freeze(['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop', 'SessionEnd']);
+// ALYDAS-674, S1. And SubagentStart: a subagent the session starts, kept as
+// a fact file and named on a pulse (`scripts/hook.mjs`), never a beat of its
+// own and never through `decide`. S2: and SubagentStop and PostToolUseFailure
+// (on Agent alone, by hooks.json's matcher), its end, the same way.
+export const HOOK_EVENTS = Object.freeze(['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop', 'SessionEnd', 'SubagentStart', 'SubagentStop', 'PostToolUseFailure']);
 
 export const AGENT = 'claude-code';
 export const THROTTLE_MS = 30_000;
@@ -111,15 +116,16 @@ const OFF = new Set(['0', 'false', 'off', 'no']);
 // apps/desk/app/device/device-form.tsx; tests/plugin/connect.test.ts pins the
 // two together).
 export const WHAT_IS_SENT =
-  `A connected session sends the desk its branch, the first line of each prompt you type (up to ${PROMPT_LINE_MAX} characters), the opening of its last reply (up to ${REPLY_LINE_MAX} characters), the name of the tool it last used, its last commit, how many commits its branch has that the default branch on origin does not, and whether origin has that commit, and its token count and estimated cost. Nothing else you type, and nothing a tool reads or writes, is sent. Set ALYDASH_SEND_PROMPT=0 to send no prompt or reply text.`;
+  `A connected session sends the desk its branch, the first line of each prompt you type (up to ${PROMPT_LINE_MAX} characters), the opening of its last reply (up to ${REPLY_LINE_MAX} characters), the name of the tool it last used, its last commit, how many commits its branch has that the default branch on origin does not, and whether origin has that commit, and its token count and estimated cost, and of each subagent it starts, its type, when it started and ended, and the one-line description it was given (up to ${BUILDER_DESCRIPTION_MAX} characters). Nothing else you type, and nothing else a tool reads or writes, is sent. Set ALYDASH_SEND_PROMPT=0 to send no prompt, reply or subagent description text.`;
 // Said once on a laptop, by the first hook that can show a person a line,
 // since a laptop connected before this version never saw the connect step
 // say it. Until it has been said, no prompt line is sent.
 export const SENDS_NOTICE = `alydash now shows more of a session on its run page. ${WHAT_IS_SENT}`;
 // The version of what is sent that a laptop has been told of
 // (`told.json` in the plugin's data folder). Raised when a beat sends more:
-// 2 for ALYDAS-515's reply opening and git facts.
-export const SENDS_VERSION = 2;
+// 2 for ALYDAS-515's reply opening and git facts; 3 for ALYDAS-674's
+// subagents (P3), which no beat names until the laptop is told.
+export const SENDS_VERSION = 3;
 
 export const STOP_REASON = 'Stopped from the desk.';
 export const CAP_NOTICE =
@@ -599,6 +605,16 @@ export function decide(event, input, state, now, env = {}) {
   // A Stop whose last beat did not already say idle beats whatever the
   // throttle, so the card never says working while the session waits.
   const turningIdle = event === 'Stop' && !String(next.last?.statusLine ?? '').endsWith(' · idle');
+  // ALYDAS-674, Gate 8 (W1, the lead's pick on Ask afbd771d). The other way:
+  // a prompt or a tool whose last beat said idle beats whatever the throttle,
+  // so the pill never reads Idle while the session (and its builders) works.
+  // At most once a throttle (`wokeAt`), so a session of turns as short as
+  // hooks allow still beats at most four times every 30 s
+  // (tests/plugin/session.test.ts measures it against the beat limit).
+  const turningWorking =
+    (event === 'UserPromptSubmit' || event === 'PostToolUse') &&
+    String(next.last?.statusLine ?? '').endsWith(' · idle') &&
+    (typeof next.wokeAt !== 'number' || now - next.wokeAt >= THROTTLE_MS);
   // ALYDAS-515. A Stop whose reply or commit is not what the last Stop sent
   // beats too, so the page has the turn's last reply.
   // A Stop that knows neither is no reason to beat.
@@ -609,6 +625,7 @@ export function decide(event, input, state, now, env = {}) {
   const due =
     ALWAYS_BEATS.has(event) ||
     turningIdle ||
+    turningWorking ||
     newOutcome ||
     raised !== null ||
     // ALYDAS-265. Over its budget, so every hook asks whether it was extended.
@@ -635,6 +652,7 @@ export function decide(event, input, state, now, env = {}) {
   const start = runStartOf(env);
   if (start !== null) beat.start = start;
   next.lastBeatAt = now;
+  if (turningWorking) next.wokeAt = now;
   next.last = { ...beat };
   delete next.last.workItem;
   delete next.last.ended;

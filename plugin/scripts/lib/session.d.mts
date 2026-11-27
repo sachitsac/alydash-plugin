@@ -3,7 +3,15 @@
 import type { GitFacts } from './outcome.mjs';
 import type { Usage } from './usage.mjs';
 
-export type HookEvent = 'SessionStart' | 'UserPromptSubmit' | 'PostToolUse' | 'Stop' | 'SessionEnd';
+export type HookEvent =
+  | 'SessionStart'
+  | 'UserPromptSubmit'
+  | 'PostToolUse'
+  | 'Stop'
+  | 'SessionEnd'
+  | 'SubagentStart'
+  | 'SubagentStop'
+  | 'PostToolUseFailure';
 
 // What Claude Code hands a hook on stdin, plus the branch hook.mjs reads.
 export type HookInput = {
@@ -76,6 +84,8 @@ export type SessionState = {
   run: string;
   startedAt: number;
   lastBeatAt: number | null;
+  // ALYDAS-674, Gate 8 (W1). When a turn back to working last beat at once.
+  wokeAt?: number;
   idle: boolean;
   stopped: boolean;
   capped: boolean;
