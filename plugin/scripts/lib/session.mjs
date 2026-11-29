@@ -116,7 +116,7 @@ const OFF = new Set(['0', 'false', 'off', 'no']);
 // apps/desk/app/device/device-form.tsx; tests/plugin/connect.test.ts pins the
 // two together).
 export const WHAT_IS_SENT =
-  `A connected session sends the desk its branch, the first line of each prompt you type (up to ${PROMPT_LINE_MAX} characters), the opening of its last reply (up to ${REPLY_LINE_MAX} characters), the name of the tool it last used, its last commit, how many commits its branch has that the default branch on origin does not, and whether origin has that commit, and its token count and estimated cost, and of each subagent it starts, its type, when it started and ended, and the one-line description it was given (up to ${BUILDER_DESCRIPTION_MAX} characters). Nothing else you type, and nothing else a tool reads or writes, is sent. Set ALYDASH_SEND_PROMPT=0 to send no prompt, reply or subagent description text.`;
+  `A connected session sends the desk its branch, the first line of each prompt you type (up to ${PROMPT_LINE_MAX} characters), the opening of its last reply (up to ${REPLY_LINE_MAX} characters), the name of the tool it last used, its last commit, how many commits its branch has that the default branch on origin does not, and whether origin has that commit, and its token count and estimated cost, and the names of any models it could not price, and of each subagent it starts, its type, when it started and ended, and the one-line description it was given (up to ${BUILDER_DESCRIPTION_MAX} characters). It also says when prompt lines are not sent, and why. Nothing else you type, and nothing else a tool reads or writes, is sent. Set ALYDASH_SEND_PROMPT=0 to send no prompt, reply or subagent description text.`;
 // Said once on a laptop, by the first hook that can show a person a line,
 // since a laptop connected before this version never saw the connect step
 // say it. Until it has been said, no prompt line is sent.
@@ -124,8 +124,20 @@ export const SENDS_NOTICE = `alydash now shows more of a session on its run page
 // The version of what is sent that a laptop has been told of
 // (`told.json` in the plugin's data folder). Raised when a beat sends more:
 // 2 for ALYDAS-515's reply opening and git facts; 3 for ALYDAS-674's
-// subagents (P3), which no beat names until the laptop is told.
-export const SENDS_VERSION = 3;
+// subagents (P3), which no beat names until the laptop is told; 4 for
+// ALYDAS-695's names of the models a session could not price (P3), which no
+// beat names until the laptop is told.
+export const SENDS_VERSION = 4;
+// Whether a laptop's `told.json` says it has been told SENDS_VERSION: the
+// one comparison hook.mjs makes, so a test reads it as the hook does
+// (ALYDAS-696, Gate 6). A laptop told 3 is not told.
+export function toldNow(told) {
+  return Number(told?.sends) >= SENDS_VERSION;
+}
+// ALYDAS-696, S1 (P2). How many of a session's prompt lines a beat carries,
+// its newest: runs' SESSION_FACT_BOUNDS.prompts (tests/plugin/session.test.ts
+// holds the two to each other).
+export const PROMPTS_SENT = 20;
 
 export const STOP_REASON = 'Stopped from the desk.';
 export const CAP_NOTICE =
@@ -219,6 +231,10 @@ export function sendsPrompt(env) {
 // characters a card never draws removed, the ends trimmed, cut to
 // PROMPT_LINE_MAX code points. Blank when the first line is: a later line is
 // never read in its place.
+// Gate 8 of ALYDAS-695 (C2). Whether a line is well-formed text: no lone
+// surrogate, which runs' heartbeat drops (`wellFormedLine`).
+const wellFormed = (text) => typeof text === 'string' && text.isWellFormed();
+
 export function promptLine(prompt) {
   if (typeof prompt !== 'string') return '';
   return firstLine(prompt, PROMPT_LINE_MAX);
@@ -382,6 +398,9 @@ function freshState(sessionId, now) {
     heard: [],
     last: null,
     prompt: null,
+    // ALYDAS-696, S1. The first line of each prompt typed, with when, the
+    // newest PROMPTS_SENT, only while prompt lines may be sent.
+    prompts: [],
     reply: null,
     tool: '',
     usage: null,
@@ -413,8 +432,8 @@ function linkOf(env, state, branch, work) {
   return { by: 'branch', key: open[0] ?? null, spare: open.length > 1 };
 }
 
-function bodyOf(state, branch, idle, link, ended, outcome) {
-  return withOutcome(withDoing(bodyBefore(state, branch, idle, link, ended), state, ended), outcome);
+function bodyOf(state, branch, idle, link, ended, outcome, facts) {
+  return withOutcome(withDoing(bodyBefore(state, branch, idle, link, ended), state, ended, facts), outcome);
 }
 
 // ALYDAS-515, S1 (design D1, D2). What a session that stopped came to, on
@@ -449,12 +468,28 @@ const outcomeKey = (outcome) =>
 // what `promptLine` cut: null (never sent: the laptop not told, or no prompt
 // yet) leaves the desk's alone, and blank clears it, as sending switched off
 // sends (ALYDAS-526 c3).
-function withDoing(body, state, ended) {
+//
+// ALYDAS-696, S1 (P2, P3). Every beat but the ended one carries every kept
+// prompt line with when it was typed (`prompts`), and says why it sends
+// none when prompt lines are switched off or the laptop is not yet told
+// (`promptsOff`, a word and never a prompt's text). `unpriced`, the names of
+// the models the session could not price, rides only once the laptop has
+// been told SENDS_VERSION 4 (`facts.told`).
+function withDoing(body, state, ended, facts = {}) {
   if (!ended) {
     if (typeof state.prompt === 'string') body.prompt = state.prompt;
     body.tool = typeof state.tool === 'string' ? state.tool : '';
+    // Gate 8 of ALYDAS-695. None while prompts are off or the laptop is not
+    // told (C4), and never an ill-formed line a state kept before (C2).
+    const sends = facts.promptsOff !== 'off' && facts.promptsOff !== 'notTold';
+    const prompts = sends && Array.isArray(state.prompts) ? state.prompts.filter((one) => wellFormed(one?.line)).slice(-PROMPTS_SENT) : [];
+    if (prompts.length > 0) body.prompts = prompts.map((one) => ({ at: one.at, line: one.line }));
+    if (facts.promptsOff === 'off' || facts.promptsOff === 'notTold') body.promptsOff = facts.promptsOff;
   }
   const figures = usageFigures(state.usage);
+  if (figures !== null && facts.told === true && Array.isArray(figures.unpriced) && figures.unpriced.length > 0) {
+    body.unpriced = figures.unpriced.slice(0, 5);
+  }
   if (figures !== null) {
     body.tokens = figures.tokens;
     if (figures.costUsd !== null) {
@@ -560,7 +595,20 @@ export function decide(event, input, state, now, env = {}) {
   // blanks it (a blank clears the desk's); the turn is still a new turn.
   const wake = event === 'UserPromptSubmit' && isSystemWake(input?.prompt);
   if (event === 'UserPromptSubmit') {
-    if (!wake) next.prompt = sendsPrompt(env) && input?.told === true ? promptLine(input?.prompt) : null;
+    // Gate 8 of ALYDAS-695 (C2). A first line that is not well-formed text (a
+    // lone surrogate) is never kept: the line stays as it was, and it joins
+    // no list, so no beat resends it (the desk drops one the same way).
+    const line = sendsPrompt(env) && input?.told === true ? promptLine(input?.prompt) : null;
+    if (!wake && (line === null || wellFormed(line))) next.prompt = line;
+    // ALYDAS-696, S1 (P2). And kept with when it was typed, beside the ones
+    // before it, so a prompt typed inside a throttle still reaches the desk.
+    // One instant once: a second prompt in the same millisecond takes the
+    // first one's place, as the desk keeps each instant once.
+    if (!wake && typeof line === 'string' && line !== '' && wellFormed(line)) {
+      const at = new Date(now).toISOString();
+      const kept = (Array.isArray(next.prompts) ? next.prompts : []).filter((one) => one.at !== at);
+      next.prompts = [...kept, { at, line: next.prompt }].slice(-PROMPTS_SENT);
+    }
     // ALYDAS-515. A new turn's reply is not written yet.
     next.reply = null;
     next.tool = '';
@@ -579,6 +627,9 @@ export function decide(event, input, state, now, env = {}) {
   if (!sendsPrompt(env)) {
     next.prompt = '';
     next.reply = outcomeEvent ? '' : null;
+    // Gate 8 of ALYDAS-695 (C4). And the lines kept while it was on are
+    // dropped, so no beat after carries them (the desk keeps its own rows).
+    next.prompts = [];
   }
   // Gate 8 (W6). The git facts are part of what SENDS_VERSION 2 tells a
   // laptop, so they wait for the notice as the reply does; the prompt switch
@@ -643,7 +694,11 @@ export function decide(event, input, state, now, env = {}) {
   // ALYDAS-266. Kept beside the beat, so applyReply knows whose word a
   // refused item was.
   next.link = linkOf(env, next, input?.branch ?? null, input?.work);
-  const beat = bodyOf(next, input?.branch ?? null, next.idle, next.link, ended, outcome);
+  const facts = {
+    promptsOff: !sendsPrompt(env) ? 'off' : input?.told !== true ? 'notTold' : null,
+    told: input?.told === true,
+  };
+  const beat = bodyOf(next, input?.branch ?? null, next.idle, next.link, ended, outcome, facts);
   // ALYDAS-544. The wake's own beat says nothing of the prompt; the turn's
   // later beats carry the kept line, as any turn's do. Prompts off still
   // sends its blank.
@@ -661,6 +716,11 @@ export function decide(event, input, state, now, env = {}) {
   delete next.last.idle;
   delete next.last.prompt;
   delete next.last.tool;
+  // ALYDAS-696, S1. Said on every beat from the state, and never by the
+  // ended beat that follows a stop.
+  delete next.last.prompts;
+  delete next.last.promptsOff;
+  delete next.last.unpriced;
   // ALYDAS-515. Said on the beat that read them, and on no other.
   delete next.last.reply;
   delete next.last.commit;

@@ -95,6 +95,7 @@ import {
   itemRetry,
   sendsPrompt,
   switchedOffSentence,
+  toldNow,
 } from './lib/session.mjs';
 import {
   BUILDER_ID,
@@ -327,7 +328,7 @@ function watchedBuilders(job, subagents) {
   if (typeof job?.stateFile !== 'string' || typeof job?.dataDir !== 'string') return null;
   const sessionId = basename(job.stateFile, '.json');
   if (!SESSION_ID.test(sessionId)) return null;
-  const told = Number(readJson(join(job.dataDir, TOLD_FILE))?.sends) >= SENDS_VERSION;
+  const told = toldNow(readJson(join(job.dataDir, TOLD_FILE)));
   return buildersFor(dirname(job.stateFile), sessionId, told, { subagents, describe: told && sendsPrompt(process.env) }).builders ?? null;
 }
 
@@ -482,7 +483,7 @@ async function flush(flushFile, subagents) {
   const job = readJson(flushFile);
   rmSync(flushFile, { force: true });
   if (!job) return;
-  if (!(Number(readJson(join(job.dataDir, TOLD_FILE))?.sends) >= SENDS_VERSION)) return;
+  if (!toldNow(readJson(join(job.dataDir, TOLD_FILE)))) return;
   const watching = readJson(job.watchFile);
   if (!isAlive(watching?.watcher)) return;
   const state = readJson(job.stateFile);
@@ -541,7 +542,7 @@ async function hook(env) {
   // sends. The hook that tells it sends no prompt line itself: the line
   // starts with the next prompt, after the notice has been on screen.
   const toldFile = join(dataDir, TOLD_FILE);
-  const told = Number(readJson(toldFile)?.sends) >= SENDS_VERSION;
+  const told = toldNow(readJson(toldFile));
   const beats = sendsHeartbeat(entry);
   if (beats && !told && ANNOUNCES.has(event)) {
     try {

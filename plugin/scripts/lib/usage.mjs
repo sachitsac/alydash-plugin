@@ -96,12 +96,49 @@ export function tokensOf(usage) {
   );
 }
 
+// ALYDAS-697, S5. The models the table has no price for, named so the desk
+// can say which (`unpriced` on the beat): the newest UNPRICED_KEPT distinct,
+// each as `baseModel` lists it, and only a name the desk takes. Both are
+// copies of the desk's bounds (`SESSION_FACT_BOUNDS.unpriced` and
+// `UNPRICED_MODEL` in packages/modules/runs/src/heartbeat-body.ts), pinned
+// by tests/plugin/usage.test.ts; the plugin imports nothing of the desk. A
+// name outside it (`<synthetic>`, a blank model) is counted in tokens and not
+// named.
+export const UNPRICED_KEPT = 5;
+export const UNPRICED_NAME = /^[A-Za-z0-9._:\[\]-]{1,100}$/;
+
 const EMPTY = Object.freeze({ tokens: 0, costUsd: 0, priced: 0, files: {} });
 
 // The count with its sums at nothing and its place in every file kept: a new
-// run in the same session counts from here on.
+// run in the same session counts from here on. Its unpriced models go with
+// the sums (no list is none, as in a state written before ALYDAS-697).
 export function restartUsage(usage) {
   return { ...EMPTY, files: { ...(usage?.files ?? {}) } };
+}
+
+// A kept list of names, as the state file holds it, read back: names only,
+// each the desk takes, distinct, the newest UNPRICED_KEPT.
+function unpricedOf(list) {
+  if (!Array.isArray(list)) return [];
+  const kept = [];
+  for (const name of list) {
+    if (typeof name !== 'string' || !UNPRICED_NAME.test(name)) continue;
+    const at = kept.indexOf(name);
+    if (at !== -1) kept.splice(at, 1);
+    kept.push(name);
+  }
+  return kept.slice(-UNPRICED_KEPT);
+}
+
+// One model the table could not price, named newest: moved to the end when
+// it is named already, and the oldest let go past UNPRICED_KEPT.
+function nameUnpriced(sums, model) {
+  const name = baseModel(model);
+  if (!UNPRICED_NAME.test(name)) return;
+  const at = sums.unpriced.indexOf(name);
+  if (at !== -1) sums.unpriced.splice(at, 1);
+  sums.unpriced.push(name);
+  if (sums.unpriced.length > UNPRICED_KEPT) sums.unpriced.shift();
 }
 
 // One transcript line's spend, added to `sums`, unless its message was
@@ -132,6 +169,8 @@ function addLine(text, sums, ids) {
   if (cost !== null) {
     sums.costUsd += cost;
     sums.priced += 1;
+  } else {
+    nameUnpriced(sums, message.model);
   }
 }
 
@@ -165,11 +204,17 @@ function readFrom(path, place, sums) {
 
 // The session's spend so far: `previous` (a session's `usage` as its state
 // file keeps it, or nothing) with whatever its transcripts gained since.
-// `{ tokens, costUsd, priced, files }`: every token, the dollars of the
-// messages that could be priced, how many those were, and each file's place.
+// `{ tokens, costUsd, priced, unpriced, files }`: every token, the dollars of
+// the messages that could be priced, how many those were, the models that
+// could not be (ALYDAS-697), and each file's place.
 export function readUsage(transcriptPath, previous) {
   const before = previous !== null && typeof previous === 'object' ? previous : EMPTY;
-  const sums = { tokens: count(before.tokens), costUsd: count(before.costUsd), priced: count(before.priced) };
+  const sums = {
+    tokens: count(before.tokens),
+    costUsd: count(before.costUsd),
+    priced: count(before.priced),
+    unpriced: unpricedOf(before.unpriced),
+  };
   const places = before.files !== null && typeof before.files === 'object' ? before.files : {};
   const files = {};
   if (typeof transcriptPath !== 'string' || !transcriptPath.endsWith('.jsonl')) return { ...sums, files: { ...places } };
@@ -194,14 +239,19 @@ export function readUsage(transcriptPath, previous) {
 // What a beat says of a count: `{ tokens, costUsd }`, each within the desk's
 // wall, the cost to four places and null when no message could be priced
 // (the desk would draw a 0 as "$0.00"). Null when there is no count.
+// ALYDAS-697, S5: and `unpriced`, the models named that could not be priced,
+// newest last, only when there is one; the beat sends it once told
+// SENDS_VERSION 4 (`withDoing` in session.mjs).
 export function usageFigures(usage) {
   if (usage === null || typeof usage !== 'object') return null;
   // Nothing read (no transcript, or one in a shape this does not know) is
   // nothing known, not a session that spent nothing.
   if (count(usage.tokens) === 0) return null;
   const priced = count(usage.priced) > 0;
+  const unpriced = unpricedOf(usage.unpriced);
   return {
     tokens: Math.min(Math.round(count(usage.tokens)), TOKENS_MAX),
     costUsd: priced ? Math.min(Math.round(count(usage.costUsd) * 10_000) / 10_000, COST_MAX) : null,
+    ...(unpriced.length === 0 ? {} : { unpriced }),
   };
 }

@@ -1,12 +1,15 @@
 // Types for usage.mjs, so the TypeScript suites in tests/plugin can import it.
 
 // A session's count as its state file keeps it: every token, the dollars of
-// the messages that could be priced, how many those were, and how far each
-// transcript has been read ('' is the session's own, the rest its subagents').
+// the messages that could be priced, how many those were, the models that
+// could not be (ALYDAS-697, newest last; absent in a state written before),
+// and how far each transcript has been read ('' is the session's own, the
+// rest its subagents').
 export type Usage = {
   tokens: number;
   costUsd: number;
   priced: number;
+  unpriced?: string[];
   files: Record<string, { at: number; ids: string[] }>;
 };
 
@@ -15,10 +18,12 @@ export const READ_MAX_BYTES: number;
 export const SUBAGENTS_MAX: number;
 export const TOKENS_MAX: number;
 export const COST_MAX: number;
+export const UNPRICED_KEPT: number;
+export const UNPRICED_NAME: RegExp;
 
 export function baseModel(model: string | null | undefined): string;
 export function priceMessage(model: string | null | undefined, usage: unknown): number | null;
 export function tokensOf(usage: unknown): number;
 export function restartUsage(usage: Usage | null | undefined): Usage;
 export function readUsage(transcriptPath: unknown, previous?: Usage | null): Usage;
-export function usageFigures(usage: Usage | null | undefined): { tokens: number; costUsd: number | null } | null;
+export function usageFigures(usage: Usage | null | undefined): { tokens: number; costUsd: number | null; unpriced?: string[] } | null;

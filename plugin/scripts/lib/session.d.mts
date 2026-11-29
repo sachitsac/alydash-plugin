@@ -65,6 +65,12 @@ export type HeartbeatBody = {
   // blank to clear either; and the session's tokens and estimated cost.
   prompt?: string;
   tool?: string;
+  // ALYDAS-696, S1. Every kept prompt line with when it was typed, and why
+  // none is sent; on every beat but the ended one. ALYDAS-695: the models
+  // the session could not price, once the laptop is told version 4.
+  prompts?: { at: string; line: string }[];
+  promptsOff?: 'off' | 'notTold';
+  unpriced?: string[];
   tokens?: number;
   costUsd?: number;
   costExact?: false;
@@ -115,6 +121,10 @@ export type SessionState = {
   // last tool's name, the session's count, and whether the desk's last answer
   // was the budget stop. Absent in a state file written before.
   prompt?: string | null;
+  // ALYDAS-696, S1. The newest PROMPTS_SENT prompt lines typed, with when,
+  // kept only while prompt lines may be sent. Absent in a state file
+  // written before.
+  prompts?: { at: string; line: string }[];
   tool?: string;
   usage?: Usage | null;
   held?: boolean;
@@ -181,6 +191,8 @@ export const REPLY_LINE_MAX: number;
 export const WHAT_IS_SENT: string;
 export const SENDS_NOTICE: string;
 export const SENDS_VERSION: number;
+export function toldNow(told: unknown): boolean;
+export const PROMPTS_SENT: number;
 export const HOOK_EVENTS: readonly HookEvent[];
 
 export function cleanMessage(text: string): string | null;
