@@ -372,29 +372,6 @@ async function work(jobFile, nonce) {
   const refused = refusedEnv(process.env);
   if (refused.length > 0) logLine(files, `ALYDASH_RUNNER_ENV may not add ${refused.join(', ')}: the worker sets who a session reports as`);
 
-  // Gate 6 fix. What the desk answered the acknowledgement of a session
-  // already launched, sent again, filed. Since ALYDAS-511 (plugin 0.10.6) a
-  // session is launched only after its acknowledgement was taken, so this
-  // applies only to a session a worker from before 0.10.6 launched and filed
-  // unacknowledged. For that one, a 409 is the desk saying the start is no
-  // longer this token's: the session is ended, and the start is done here,
-  // so a second delivery begins nothing and a person's new press is the only
-  // run. A start not yet launched that the desk refuses is `settle`'s.
-  const acked = (id, began, status) => {
-    if (status !== 409) return file(id, { ...began, acked: status !== null, ackStatus: status });
-    if (Number.isInteger(began.pid) && began.pid > 0) {
-      try {
-        process.kill(-began.pid, 'SIGTERM');
-      } catch {
-        try {
-          process.kill(began.pid, 'SIGTERM');
-        } catch {}
-      }
-    }
-    file(id, { ...began, acked: true, ackStatus: status, done: true });
-    logLine(files, `ended the session for ${id}: the desk refused its acknowledgement, so the start is no longer this runner's`);
-  };
-
   // The live entry for this repository on the job's desk, read fresh each time.
   const entryNow = () => {
     const entry = pickCredential(job.dataDir, job.repo, { desk: job.desk });
@@ -548,14 +525,17 @@ async function work(jobFile, nonce) {
     // Gate 8 fix (G8C-5): a start filed with no session was never begun, and
     // is begun when the desk hands it back. ALYDAS-511: one filed with its
     // session and no process was not launched (a worker stopped between the
-    // acknowledgement and the launch), and is settled now. An acknowledgement
-    // of a launched session the desk did not take yet is sent again.
+    // acknowledgement and the launch), and is settled now. A launched session
+    // was acknowledged before it was launched, so nothing is sent for it again.
     for (const [id, began] of Object.entries(seenOf())) {
       if (!began || typeof began.session !== 'string') continue;
       if (waitsToLaunch(began)) await settle(entry, id, began);
-      else if (Number.isInteger(began.pid) && began.acked === false) {
-        const { status } = await acknowledge(entry, id, began);
-        if (status !== null) acked(id, began, status);
+      else if (lostAtLaunch(began)) {
+        // ALYDAS-734. Launched or not, it is not launched again: a second
+        // claude under the one session id is worse than a start left alone.
+        const { launching: _was, ...rest } = began;
+        file(id, { ...rest, done: true });
+        logLine(files, `${id} was launched by a worker that stopped before it filed the session's process, so it is not launched again`);
       }
     }
     const asked = Date.now();
@@ -588,6 +568,13 @@ async function work(jobFile, nonce) {
     );
   }
 
+  // ALYDAS-734. Filed as being launched, and no process filed after it: the
+  // worker that launched it was stopped or killed around the spawn, so
+  // whether claude runs for it is not known here.
+  function lostAtLaunch(began) {
+    return !began.done && began.launching === true && !Number.isInteger(began.pid);
+  }
+
   // The start is acknowledged, and what the desk answers decides (lib
   // ackOutcome): launch on a 200 that says acknowledged; a 409 clears the
   // worktree and drops the start (`forget`), so the desk can hand it again
@@ -595,7 +582,16 @@ async function work(jobFile, nonce) {
   // until the window from the claim is over; then, and for any other answer,
   // the start is dropped the same way, its entry and worktree gone. The
   // connection (`entry`) is read once, by the caller, for the whole of this.
+  //
+  // ALYDAS-734. A start found with its window already over (filed by a worker
+  // that stopped, picked up by one started later) is never launched: nobody
+  // is waiting on a session that old. It is still acknowledged, once, since
+  // the answer says how the desk reads it. A 200 that late is a start the
+  // desk already took the acknowledgement of, so it reads as started with
+  // nothing behind it: the session it was told of is ended there. Any other
+  // answer is a start that went back to the queue, and is only dropped.
   async function settle(entry, id, began) {
+    const late = Date.now() >= began.at + ackWindow;
     let status;
     let outcome;
     for (;;) {
@@ -606,9 +602,14 @@ async function work(jobFile, nonce) {
       await sleep(ACK_RETRY_MS);
       if (!ours()) return;
     }
-    if (outcome === 'launch') return launch(entry, id, { ...began, acked: true, ackStatus: status });
+    if (outcome === 'launch' && !late) return launch(entry, id, { ...began, acked: true, ackStatus: status });
+    if (outcome === 'launch') await endUnlaunched(id, began.session);
     await clearWorktree(job.root, worktreePath(job.root, id));
     forget(id);
+    if (late) {
+      logLine(files, `dropped ${id}: its acknowledgement window ended before it was launched, so nothing was launched`);
+      return;
+    }
     if (outcome === 'refused') {
       logLine(files, `dropped ${id}: the desk refused its acknowledgement, so the start is no longer this runner's, and nothing was launched`);
       return;
@@ -623,10 +624,13 @@ async function work(jobFile, nonce) {
   }
 
   // Claude Code, for a start the desk took the acknowledgement of. The prompt
-  // is filed only until here.
+  // is filed only until here. ALYDAS-734: from here until its process is
+  // filed the start is filed as being launched, with no prompt, so a worker
+  // that finds it so (this one died in between) does not take it for one that
+  // waits to launch, and launch the session a second time.
   async function launch(entry, id, began) {
-    file(id, began);
     const { prompt, ...rest } = began;
+    file(id, { ...rest, launching: true });
     const out = openSync(join(files.logs, `${id}.log`), 'a', 0o600);
     let child;
     try {
@@ -681,12 +685,10 @@ async function work(jobFile, nonce) {
     // for it.
     const unbegun = !firstDelivery(seen, taken.id) && typeof seen[taken.id]?.session !== 'string';
     if (!firstDelivery(seen, taken.id) && !unbegun) {
-      const began = seen[taken.id];
       // Delivered again before it was launched: settled as the loop does.
-      if (waitsToLaunch(began)) return settle(entry, taken.id, began);
-      // Delivered again: the desk did not hear the acknowledgement in time.
-      // One the desk refused the acknowledgement of is done: nothing to say.
-      if (began?.session && began.ackStatus !== 409) acked(taken.id, began, (await acknowledge(entry, taken.id, began)).status);
+      if (waitsToLaunch(seen[taken.id])) return settle(entry, taken.id, seen[taken.id]);
+      // Delivered again after it was launched, or once it was done: the desk
+      // took its acknowledgement before the launch, so there is nothing to say.
       return;
     }
     // ALYDAS-127, S7 (Ask 79e3e335). A held session is resumed in place, by
