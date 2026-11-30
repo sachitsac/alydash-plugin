@@ -13,12 +13,15 @@
 //      twice (`firstDelivery`);
 //   2. makes a worktree beside the repository, `../<repo>-<start>`, from
 //      origin's default branch (`worktreePath`);
-//   3. runs Claude Code there on the person's own subscription,
-//      `claude -p "<prompt>" --permission-mode auto --session-id <uuid>`
-//      (Ask ddad76ac, and amendment 45: the session is named up front, so its
-//      id is known before it runs) with the four variables the session's
-//      hooks and the pipeline read (`claudeEnv`);
-//   4. acknowledges it with that session (`POST /api/runner/laptop/claimed`);
+//   3. names the session up front (a uuid; Ask ddad76ac, amendment 45) and
+//      acknowledges the start with it (`POST /api/runner/laptop/claimed`)
+//      before anything runs (ALYDAS-511, design D5): the desk's answer says
+//      whether to launch, try again, or let the start go (`ackOutcome`);
+//   4. on a 200, runs Claude Code there on the person's own subscription,
+//      `claude -p "<prompt>" --permission-mode auto --session-id <uuid>`,
+//      with a named list of variables and no more (ALYDAS-711): SESSION_ENV,
+//      what the person lists in ALYDASH_RUNNER_ENV, and the five the worker
+//      sets for the session's hooks and the pipeline (`claudeEnv`);
 //   5. stops the process once the run has ended: the session's own hook
 //      records the desk's stop in its state file (lib/session.mjs
 //      applyReply, `stopped`), and `runEnded` reads it.
@@ -43,6 +46,11 @@ export const CLAIM_MIN_MS = 2_000;
 export const CLAIM_BACKOFF_MS = 15_000;
 // How often the worker looks at its running sessions.
 export const RUNNER_TICK_MS = 2_000;
+// The desk's ACK_WINDOW_MS (runs' run-start-state.ts), copied: how long from
+// the claim an acknowledgement the desk did not answer is tried again.
+export const ACK_WINDOW_MS = 2 * 60 * 1000;
+// Between two tries of an acknowledgement.
+export const ACK_RETRY_MS = 5_000;
 
 // The desk's START_ID (runs' run-start-state.ts), copied: an id it would
 // never hand out is never made into a path.
@@ -52,8 +60,11 @@ export const NOT_A_REPO = 'Run /alydash:runner inside the GitHub repository of a
 export const NOT_CONNECTED = 'This repository is not connected to a desk. Run /alydash:connect first, then /alydash:runner.';
 export const RECONNECT =
   'This connection cannot take work from the desk: it was made before the laptop runner. Reconnect with /alydash:connect, then run /alydash:runner again.';
+// What the person reads when the worker starts. It says the session's
+// variables are a named list (ALYDAS-711), since a session that cannot sign in
+// for want of one fails where nobody is looking; commands/runner.md says the same.
 export const runnerStarted = (appName, desk) =>
-  `The laptop runner is taking work for ${oneLine(appName)} from ${desk}. Each start runs as a Claude Code session in a worktree beside this repository. Stop it with /alydash:runner stop.`;
+  `The laptop runner is taking work for ${oneLine(appName)} from ${desk}. Each start runs as a Claude Code session in a worktree beside this repository. A session is given a named list of variables, not your whole shell: if it needs another (the one Claude Code signs in with, for example), list its name in ALYDASH_RUNNER_ENV before you start the runner. Stop it with /alydash:runner stop.`;
 export const runnerAlready = (appName, desk) => `The laptop runner is already taking work for ${oneLine(appName)} from ${desk}.`;
 export const RUNNER_STOPPED = 'The laptop runner stopped taking work here. Sessions it started carry on until they end.';
 export const RUNNER_NOT_RUNNING = 'No laptop runner is taking work here.';
@@ -100,9 +111,42 @@ export function claudeArgs(prompt, sessionId) {
   return ['-p', prompt, '--permission-mode', 'auto', '--session-id', sessionId];
 }
 
-// The session's environment: the worker's own, with the four the desk's
-// start is told by set, each from the start and never inherited, so a value
-// left in the person's shell never names another start.
+// ALYDAS-711 (design D4). The names of the worker's own environment a session
+// is given, when the worker has them. SSH_AUTH_SOCK is a capability, not a
+// setting: it lets the session's git push through the person's ssh agent.
+// GNUPGHOME is one too: it names where the person's gpg keys are, so the
+// session's git can sign commits and tags as them.
+export const SESSION_ENV = Object.freeze([
+  'HOME', 'USER', 'LOGNAME', 'PATH', 'SHELL', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ',
+  'SSH_AUTH_SOCK', 'XDG_CONFIG_HOME', 'CLAUDE_CONFIG_DIR', 'PNPM_HOME', 'COREPACK_HOME',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy', 'NODE_EXTRA_CA_CERTS',
+  'TERM', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'NVM_DIR', 'VOLTA_HOME', 'FNM_DIR', 'ASDF_DIR', 'PYENV_ROOT', 'GNUPGHOME',
+]);
+
+// The names ALYDASH_RUNNER_ENV may not add: they say who the session reports
+// as. The desk token, and the five the worker sets.
+export const REFUSED_ENV = Object.freeze([
+  'ALYDASH_SESSION_TOKEN', 'ALYDASH_CREDENTIALS', 'ALYDASH_RUN_START', 'ALYDASH_WORK_ITEM', 'ALYDASH_RUN_BUDGET', 'ALYDASH_URL',
+]);
+
+const listedIn = (base) => String(base?.ALYDASH_RUNNER_ENV ?? '').split(',').map((name) => name.trim());
+
+// The names listed in ALYDASH_RUNNER_ENV that are refused, each once, in the
+// order listed: what the worker's log says.
+export function refusedEnv(base) {
+  return [...new Set(listedIn(base).filter((name) => REFUSED_ENV.includes(name)))];
+}
+
+// The session's environment (ALYDAS-711, design D4). Not the worker's own:
+// only the names on SESSION_ENV, ALYDASH_SEND_PROMPT (the person's switch,
+// which the session's hook reads), the names the person lists in
+// ALYDASH_RUNNER_ENV (comma separated, each trimmed; a name on REFUSED_ENV
+// is not passed), and that list itself, so the process that waits at a hold
+// gives the session it resumes the same.
+// Everything else the worker's shell holds is dropped, ALYDASH_SESSION_TOKEN
+// and ANTHROPIC_API_KEY among it. Then the five the worker sets, each from
+// the start and never inherited, so a value left in the person's shell never
+// names another start or desk:
 //
 //   ALYDASH_CREDENTIALS  where the plugin's credential store is (a path; the
 //                        skills read the token from it)
@@ -110,15 +154,58 @@ export function claudeArgs(prompt, sessionId) {
 //                        pipeline.py) so the desk joins the run to it
 //   ALYDASH_WORK_ITEM    the item's key, which every beat names
 //   ALYDASH_RUN_BUDGET   the start's budget in dollars, empty for none
-export function claudeEnv(base, { credentials, start }) {
+//   ALYDASH_URL          the desk the worker claimed the start from, so the
+//                        session reports with the store's entry for that desk
+export function claudeEnv(base, { credentials, start, desk }) {
+  const listed = listedIn(base).filter((name) => !REFUSED_ENV.includes(name));
+  const env = {};
+  for (const name of [...SESSION_ENV, 'ALYDASH_SEND_PROMPT', 'ALYDASH_RUNNER_ENV', ...listed]) {
+    if (name !== '' && Object.hasOwn(base, name) && base[name] !== undefined) env[name] = base[name];
+  }
   return {
-    ...base,
+    ...env,
     ALYDASH_CREDENTIALS: credentials,
     ALYDASH_RUN_START: start.id,
     ALYDASH_WORK_ITEM: start.item,
     ALYDASH_RUN_BUDGET: start.budgetUsd === null ? '' : String(start.budgetUsd),
+    ALYDASH_URL: desk,
   };
 }
+
+// The worker's own environment (Gate 8, Ask 3b6a0440). The worker is started
+// with the same short list a session gets, not the person's whole shell: it
+// lives for hours, a session can find its pid, and its own git runs whatever
+// hooks and helpers the repository's config names. So what `ps` shows of the
+// worker, and what its git children inherit, is the list, the names the
+// person listed in ALYDASH_RUNNER_ENV (the worker hands those on), and the
+// worker's own knob. This stops inheritance. It does not stop a process of
+// the same user reading another shell's environment; a sandbox does that.
+export const WORKER_KNOBS = Object.freeze(['ALYDASH_RUNNER_ACK_WINDOW_MS']);
+
+export function workerEnv(base) {
+  const listed = listedIn(base).filter((name) => !REFUSED_ENV.includes(name));
+  const env = {};
+  for (const name of [...SESSION_ENV, 'ALYDASH_SEND_PROMPT', 'ALYDASH_RUNNER_ENV', ...WORKER_KNOBS, ...listed]) {
+    if (name !== '' && Object.hasOwn(base, name) && base[name] !== undefined) env[name] = base[name];
+  }
+  return env;
+}
+
+// ALYDAS-511 (design D5). What the worker does with the desk's answer to an
+// acknowledgement, by its status, null for no answer, and its JSON body:
+// `launch` claude (200, and the body the desk's route answers on success,
+// `{ acknowledged: true }`, runner-laptop routes/claimed.ts); `refused`, the
+// start is no longer this token's (409); `retry` (no answer, or the desk
+// failed, 5xx); `drop` the start for anything else, a 200 with any other body
+// among it: a page or a proxy in front of the desk is not the desk saying yes.
+export function ackOutcome(status, json) {
+  if (status === 200) return isAcknowledged(json) ? 'launch' : 'drop';
+  if (status === 409) return 'refused';
+  if (status === null || (status >= 500 && status <= 599)) return 'retry';
+  return 'drop';
+}
+
+const isAcknowledged = (json) => json !== null && typeof json === 'object' && !Array.isArray(json) && json.acknowledged === true;
 
 // The worker's dedupe, by start id: `seen` is what it filed of the starts it
 // began (`{ [id]: { session, ref } }`). A start in it is acknowledged again

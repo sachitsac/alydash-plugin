@@ -17,6 +17,10 @@ export const RUN_FILE: string;
 export const PLUGIN_MARKETPLACE: string;
 export const PLUGIN_NAME: string;
 export function runWorkflow(): string;
+// ALYDAS-710: the repository setting an agent's pull request needs, as setup
+// says it and as status says it.
+export const PULL_REQUEST_SETTING: string;
+export const PULL_REQUEST_SETTING_UNREAD: string;
 export function deskFor(
   dataDir: string,
   repo: string,

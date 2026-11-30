@@ -19,9 +19,12 @@
 //                          G8C-4), so a carry that died is told from one that
 //                          ended.
 //
-// The worker holds no token: each claim and acknowledgement reads
-// credentials.json again, as the hook's watcher does, and sends the token only
-// to the desk the entry names. Nothing it prints or files carries the token.
+// The worker holds no token: each turn of its loop reads credentials.json
+// again, as the hook's watcher does, for that turn's claim and the
+// acknowledgements it sends, and sends the token only to the desk the entry
+// names. An acknowledgement tried again (`settle`, for up to the two-minute
+// window) goes with the entry read at the start of that turn, not a fresh
+// read each try. Nothing it prints or files carries the token.
 //
 // The job file (`runner/<repo>.json` in the plugin's data directory) is the
 // claim on the repository: it names the worker's nonce and pid, and a worker
@@ -29,6 +32,11 @@
 // is what the worker began, by start id, with the session and the process of
 // each: the dedupe, and what lets a worker started later still stop a session
 // whose run has ended. Each session's output is in `runner/logs/<start>.log`.
+//
+// ALYDAS-511 (design D5). A start is acknowledged before `claude` is launched
+// for it, and launched only when the desk answers 200. Until then it is filed
+// with its session, its worktree and its prompt and no process, so a worker
+// started later acknowledges it again and launches that same session.
 //
 // ALYDAS-523 (design D3). A session the worker began whose `claude` process
 // exited with no SessionEnd (killed, crashed) never sent its ended beat, so
@@ -52,6 +60,8 @@ import { CREDENTIALS_FILE, ensurePrivateDir, isLive, pickCredential, pluginDataD
 import { deskUrl, postJson } from './lib/desk.mjs';
 import { repoOf } from './lib/repo.mjs';
 import {
+  ACK_RETRY_MS,
+  ACK_WINDOW_MS,
   CLAIM_BACKOFF_MS,
   CLAIM_MIN_MS,
   CLAIM_HOLD_S,
@@ -63,16 +73,18 @@ import {
   RUNNER_NOT_RUNNING,
   RUNNER_STOPPED,
   RUNNER_TICK_MS,
+  ackOutcome,
   answerPrompt,
   claimEnds,
   claudeArgs,
-  claudeEnv,
+  claudeEnv, workerEnv,
   firstDelivery,
   heldPhase,
   holdOutcome,
   holdsRunnerScope,
   lastDecision,
   outOfTime,
+  refusedEnv,
   repoKey,
   resumeArgs,
   runEnded,
@@ -83,7 +95,7 @@ import {
 } from './lib/runner.mjs';
 import { isAlive, startedOf } from './lib/watch.mjs';
 import { gitFacts } from './lib/outcome.mjs';
-import { SENDS_VERSION, diedBeat } from './lib/session.mjs';
+import { SENDS_VERSION, diedBeat, runName } from './lib/session.mjs';
 
 const CLAIM_PATH = '/api/runner/laptop/claim';
 const CLAIMED_PATH = '/api/runner/laptop/claimed';
@@ -147,7 +159,8 @@ export async function start({ env = process.env, dataArg, cwd = process.cwd() } 
     cwd: here.root,
     detached: true,
     stdio: 'ignore',
-    env,
+    // The short list, not the person's shell: see workerEnv.
+    env: workerEnv(env),
   });
   child.unref();
   if (Number.isInteger(child.pid) && readJson(files.job)?.nonce === nonce) writePrivateJson(files.job, { ...job, watcher: child.pid });
@@ -324,12 +337,14 @@ async function clearWorktree(root, path) {
   await git(root, ['worktree', 'prune']);
 }
 
+// The desk's answer to an acknowledgement: its status and its JSON body, both
+// null when it did not answer.
 async function acknowledge(entry, startId, began) {
   try {
     const reply = await postJson(`${entry.desk}${CLAIMED_PATH}`, { start: startId, ref: began.ref, session: began.session }, { token: entry.token });
-    return reply.status;
+    return { status: reply.status, json: reply.json ?? null };
   } catch {
-    return null;
+    return { status: null, json: null };
   }
 }
 
@@ -342,12 +357,29 @@ async function work(jobFile, nonce) {
   const ours = () => readJson(jobFile)?.nonce === nonce;
   const seenOf = () => readJson(files.starts) ?? {};
   const file = (id, began) => writePrivateJson(files.starts, { ...seenOf(), [id]: began });
+  // Forgotten, so the start is begun when the desk hands it again.
+  const forget = (id) => {
+    const { [id]: _dropped, ...rest } = seenOf();
+    writePrivateJson(files.starts, rest);
+  };
 
-  // Gate 6 fix. What the desk answered an acknowledgement with, filed. A 409
-  // is the desk saying the start is no longer this token's (its claim went
-  // back to the queue, or ran past its hour, before the ack reached it): the
-  // session begun for it is ended, and the start is done here, so a second
-  // delivery begins nothing and a person's new press is the only run.
+  // ALYDAS-511 (design D5). How long from the claim an acknowledgement the
+  // desk did not answer is tried again. A suite shortens it.
+  const knob = Number(process.env.ALYDASH_RUNNER_ACK_WINDOW_MS);
+  const ackWindow = Number.isFinite(knob) && knob > 0 ? knob : ACK_WINDOW_MS;
+
+  // ALYDAS-711. Said once: the names the person's opt-in listed and may not add.
+  const refused = refusedEnv(process.env);
+  if (refused.length > 0) logLine(files, `ALYDASH_RUNNER_ENV may not add ${refused.join(', ')}: the worker sets who a session reports as`);
+
+  // Gate 6 fix. What the desk answered the acknowledgement of a session
+  // already launched, sent again, filed. Since ALYDAS-511 (plugin 0.10.6) a
+  // session is launched only after its acknowledgement was taken, so this
+  // applies only to a session a worker from before 0.10.6 launched and filed
+  // unacknowledged. For that one, a 409 is the desk saying the start is no
+  // longer this token's: the session is ended, and the start is done here,
+  // so a second delivery begins nothing and a person's new press is the only
+  // run. A start not yet launched that the desk refuses is `settle`'s.
   const acked = (id, began, status) => {
     if (status !== 409) return file(id, { ...began, acked: status !== null, ackStatus: status });
     if (Number.isInteger(began.pid) && began.pid > 0) {
@@ -453,7 +485,7 @@ async function work(jobFile, nonce) {
     try {
       child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'carry', began.worktree, began.session, '--outcome', outcomeFile(id)], {
         cwd: began.worktree,
-        env: claudeEnv(process.env, { credentials, start: { id, item: began.item ?? '', budgetUsd: began.budgetUsd ?? null } }),
+        env: claudeEnv(process.env, { credentials, desk: job.desk, start: { id, item: began.item ?? '', budgetUsd: began.budgetUsd ?? null } }),
         detached: true,
         stdio: ['ignore', out, out],
       });
@@ -513,12 +545,16 @@ async function work(jobFile, nonce) {
       logLine(files, 'no live connection with claim:RunStart for this repository; the runner stopped');
       break;
     }
-    // Acknowledgements the desk did not take yet are sent again. Gate 8 fix
-    // (G8C-5): only of a start that was begun, with its session; one filed
-    // with none was never begun, and is begun when the desk hands it back.
+    // Gate 8 fix (G8C-5): a start filed with no session was never begun, and
+    // is begun when the desk hands it back. ALYDAS-511: one filed with its
+    // session and no process was not launched (a worker stopped between the
+    // acknowledgement and the launch), and is settled now. An acknowledgement
+    // of a launched session the desk did not take yet is sent again.
     for (const [id, began] of Object.entries(seenOf())) {
-      if (began && began.acked === false && typeof began.session === 'string') {
-        const status = await acknowledge(entry, id, began);
+      if (!began || typeof began.session !== 'string') continue;
+      if (waitsToLaunch(began)) await settle(entry, id, began);
+      else if (Number.isInteger(began.pid) && began.acked === false) {
+        const { status } = await acknowledge(entry, id, began);
         if (status !== null) acked(id, began, status);
       }
     }
@@ -544,17 +580,113 @@ async function work(jobFile, nonce) {
   clearInterval(tick);
   if (ours()) rmSync(jobFile, { force: true });
 
+  // ALYDAS-511 (design D5). Filed with its session, worktree and prompt, and
+  // no process: acknowledged or being acknowledged, never launched.
+  function waitsToLaunch(began) {
+    return (
+      !began.done && typeof began.session === 'string' && !Number.isInteger(began.pid) && typeof began.prompt === 'string' && typeof began.worktree === 'string'
+    );
+  }
+
+  // The start is acknowledged, and what the desk answers decides (lib
+  // ackOutcome): launch on a 200 that says acknowledged; a 409 clears the
+  // worktree and drops the start (`forget`), so the desk can hand it again
+  // (ruled on the desk, Ask ef2b7572); no answer or a 5xx is tried again
+  // until the window from the claim is over; then, and for any other answer,
+  // the start is dropped the same way, its entry and worktree gone. The
+  // connection (`entry`) is read once, by the caller, for the whole of this.
+  async function settle(entry, id, began) {
+    let status;
+    let outcome;
+    for (;;) {
+      const reply = await acknowledge(entry, id, began);
+      status = reply.status;
+      outcome = ackOutcome(status, reply.json);
+      if (outcome !== 'retry' || Date.now() + ACK_RETRY_MS >= began.at + ackWindow) break;
+      await sleep(ACK_RETRY_MS);
+      if (!ours()) return;
+    }
+    if (outcome === 'launch') return launch(entry, id, { ...began, acked: true, ackStatus: status });
+    await clearWorktree(job.root, worktreePath(job.root, id));
+    forget(id);
+    if (outcome === 'refused') {
+      logLine(files, `dropped ${id}: the desk refused its acknowledgement, so the start is no longer this runner's, and nothing was launched`);
+      return;
+    }
+    const why =
+      outcome === 'retry'
+        ? `did not take its acknowledgement within ${Math.round(ackWindow / 1000)} s of the claim`
+        : status === 200
+          ? 'answered its acknowledgement 200 without saying it was acknowledged'
+          : `answered its acknowledgement ${status}`;
+    logLine(files, `dropped ${id}: the desk ${why}, so nothing was launched`);
+  }
+
+  // Claude Code, for a start the desk took the acknowledgement of. The prompt
+  // is filed only until here.
+  async function launch(entry, id, began) {
+    file(id, began);
+    const { prompt, ...rest } = began;
+    const out = openSync(join(files.logs, `${id}.log`), 'a', 0o600);
+    let child;
+    try {
+      child = spawn('claude', claudeArgs(prompt, began.session), {
+        cwd: began.worktree,
+        env: claudeEnv(process.env, { credentials, desk: entry.desk, start: { id, item: began.item ?? '', budgetUsd: began.budgetUsd ?? null } }),
+        detached: true,
+        stdio: ['ignore', out, out],
+      });
+    } finally {
+      closeSync(out);
+    }
+    const spawned = await new Promise((resolve) => {
+      child.once('spawn', () => resolve(true));
+      child.once('error', (error) => {
+        logLine(files, `could not start claude for ${id}: ${errorText(error)}`);
+        resolve(false);
+      });
+    });
+    if (!spawned) {
+      // The desk reads the start as started, and no session will report.
+      await endUnlaunched(id, began.session);
+      await clearWorktree(job.root, worktreePath(job.root, id));
+      file(id, { ...rest, done: true });
+      return;
+    }
+    child.unref();
+    file(id, { ...rest, pid: child.pid, started: await startedOf(child.pid) });
+    logLine(files, `began ${id} as session ${began.session} in ${began.worktree}`);
+  }
+
+  // A start acknowledged whose claude could not be launched. No hook wrote a
+  // state for it, so the ended beat is made here, for the session the
+  // acknowledgement named.
+  async function endUnlaunched(id, session) {
+    try {
+      const body = diedBeat({ sessionId: session, run: runName(session, Date.now()), last: null }, null, id);
+      const entry = pickCredential(job.dataDir, job.repo, { desk: job.desk });
+      if (body === null || !isLive(entry) || !sendsHeartbeat(entry)) return;
+      const reply = await postJson(`${entry.desk}${HEARTBEAT_PATH}`, { ...body, session }, { token: entry.token }).catch(() => null);
+      logLine(files, `${id} was acknowledged and never launched, so the runner sent its ended beat (${reply === null ? 'it did not reach the desk' : reply.status})`);
+    } catch (error) {
+      logLine(files, `could not end ${id} on the desk: ${errorText(error)}`);
+    }
+  }
+
   async function take(entry, taken) {
     const seen = seenOf();
     // Gate 8 fix (G8C-5, W3). Filed with no session: a worker stopped or
-    // killed while it set this start up, before claude ran. It was never
-    // begun, so it is begun now, in place of any worktree half made for it.
+    // killed while it set this start up, before it was acknowledged. It was
+    // never begun, so it is begun now, in place of any worktree half made
+    // for it.
     const unbegun = !firstDelivery(seen, taken.id) && typeof seen[taken.id]?.session !== 'string';
     if (!firstDelivery(seen, taken.id) && !unbegun) {
-      // Delivered again: the desk did not hear the acknowledgement in time.
       const began = seen[taken.id];
-      // One the desk refused the acknowledgement of was ended: nothing to say.
-      if (began?.session && began.ackStatus !== 409) acked(taken.id, began, await acknowledge(entry, taken.id, began));
+      // Delivered again before it was launched: settled as the loop does.
+      if (waitsToLaunch(began)) return settle(entry, taken.id, began);
+      // Delivered again: the desk did not hear the acknowledgement in time.
+      // One the desk refused the acknowledgement of is done: nothing to say.
+      if (began?.session && began.ackStatus !== 409) acked(taken.id, began, (await acknowledge(entry, taken.id, began)).status);
       return;
     }
     // ALYDAS-127, S7 (Ask 79e3e335). A held session is resumed in place, by
@@ -564,8 +696,9 @@ async function work(jobFile, nonce) {
       return;
     }
     // Filed before anything runs, so a second delivery while this one is
-    // being set up begins nothing.
-    file(taken.id, { session: null, ref: null, pid: null, acked: false, at: Date.now() });
+    // being set up begins nothing. `at` is the claim, which the window runs from.
+    const at = Date.now();
+    file(taken.id, { session: null, ref: null, pid: null, acked: false, at });
     if (unbegun) logLine(files, `${taken.id} was filed but never begun (the worker stopped while setting it up), so it is begun now`);
     let path;
     try {
@@ -578,51 +711,14 @@ async function work(jobFile, nonce) {
       });
     } catch (error) {
       logLine(files, `could not make the worktree for ${taken.id}: ${errorText(error)}`);
-      // Forgotten, so the start is tried again when the desk hands it back.
-      const { [taken.id]: _dropped, ...rest } = seenOf();
-      writePrivateJson(files.starts, rest);
+      forget(taken.id);
       return;
     }
+    // The session is named before it runs, so the acknowledgement can name it.
     const session = randomUUID();
-    const out = openSync(join(files.logs, `${taken.id}.log`), 'a', 0o600);
-    let child;
-    try {
-      child = spawn('claude', claudeArgs(taken.prompt, session), {
-        cwd: path,
-        env: claudeEnv(process.env, { credentials, start: taken }),
-        detached: true,
-        stdio: ['ignore', out, out],
-      });
-    } finally {
-      closeSync(out);
-    }
-    const spawned = await new Promise((resolve) => {
-      child.once('spawn', () => resolve(true));
-      child.once('error', (error) => {
-        logLine(files, `could not start claude for ${taken.id}: ${errorText(error)}`);
-        resolve(false);
-      });
-    });
-    if (!spawned) {
-      const { [taken.id]: _dropped, ...rest } = seenOf();
-      writePrivateJson(files.starts, rest);
-      return;
-    }
-    child.unref();
-    const began = {
-      session,
-      ref: `pid-${child.pid}`,
-      pid: child.pid,
-      started: await startedOf(child.pid),
-      worktree: path,
-      item: taken.item,
-      budgetUsd: taken.budgetUsd,
-      acked: false,
-      at: Date.now(),
-    };
+    const began = { session, ref: `session-${session}`, pid: null, worktree: path, item: taken.item, budgetUsd: taken.budgetUsd, prompt: taken.prompt, acked: false, at };
     file(taken.id, began);
-    logLine(files, `began ${taken.id} as session ${session} in ${path}`);
-    acked(taken.id, began, await acknowledge(entry, taken.id, began));
+    await settle(entry, taken.id, began);
   }
 }
 

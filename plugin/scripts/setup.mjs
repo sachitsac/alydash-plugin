@@ -204,9 +204,10 @@ export function syncWorkflow({ deployName }) {
 
 // ALYDAS-127, S6 (the plan's P3). run.yml for a repository: what the desk
 // dispatches when a person presses Start with agent on an item and picks the
-// GitHub Actions runner. Its two inputs are the start and the item. The job
+// GitHub Actions runner. Its two inputs are the start and the item. It
 // trades its OIDC token (run.yml on main, the desk as the audience) at
-// /api/github/run-token for a desk token bound to that one start, installs the
+// /api/github/run-token for a desk token bound to that one start (through a
+// pickup code since ALYDAS-710, below), installs the
 // alydash plugin, and runs the start's prompt in Claude Code on the person's
 // own subscription (the CLAUDE_CODE_OAUTH_TOKEN secret, which
 // `claude setup-token` prints). No desk secret is in it. The inputs reach the
@@ -235,6 +236,15 @@ export const RUN_FILE = '.github/workflows/run.yml';
 export const PLUGIN_MARKETPLACE = 'https://github.com/sachitsac/alydash-plugin.git';
 export const PLUGIN_NAME = 'alydash@alydash';
 
+// ALYDAS-710. The agent opens its pull request with the workflow's own token,
+// and GitHub lets that token open one only when this repository setting is
+// on. Setup says so wherever its run.yml is; status says it too, and that it
+// did not look: it asks gh for merged pull requests and nothing else.
+const THE_SETTING = '"Allow GitHub Actions to create and approve pull requests"';
+const WHERE_IT_IS = "in this repository's Settings, under Actions, General";
+export const PULL_REQUEST_SETTING = `For an agent's run on GitHub Actions to open its pull request, turn on ${THE_SETTING} ${WHERE_IT_IS}.`;
+export const PULL_REQUEST_SETTING_UNREAD = `Not checked here: an agent's run on GitHub Actions opens its pull request only when ${THE_SETTING} is on, ${WHERE_IT_IS}.`;
+
 // Gate 8 fix (G8S-5, ruled in Ask 5b44eb42). What the job runs is pinned. Each
 // action by its full commit, its release tag beside it (actions/checkout's
 // v4.4.0, a lightweight tag; claude-code-action's v1.0.270, an annotated tag,
@@ -253,16 +263,38 @@ const CLAUDE_CODE_ACTION = 'anthropics/claude-code-action@9eb012b6d0900c2b9eede6
 const CLAUDE_CODE_VERSION = '2.1.321';
 const PLUGIN_VERSION = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', '.claude-plugin', 'plugin.json'), 'utf8')).version;
 
+// ALYDAS-710. The file is two jobs, so the job that runs the agent cannot ask
+// GitHub for an identity token (docs/decisions/2026-11-29-agent-run-token-scope.md).
+// `exchange` holds `id-token: write` alone and trades the token at the desk
+// for a pickup code, its one output. The code is not masked: GitHub drops a
+// masked job output. `run` holds `contents: write` and `pull-requests: write`,
+// checks out with no stored credential, redeems the code at
+// /api/github/run-pickup for the run token, and hands the action the
+// workflow's own token, which is what the agent pushes and opens its pull
+// request with. The carry step is handed that token as GH_TOKEN, because the
+// action sets it for its own step alone.
 export function runWorkflow() {
   return [
     `${OURS} The desk starts agent work on an item here, on your`,
     '# Claude subscription, when you press Start with agent and pick GitHub Actions.',
     '#',
-    '# The desk dispatches this file with the start and the item. The job asks',
-    "# GitHub for an OpenID Connect token for this run, with the desk's address as",
-    '# the audience, and trades it at the desk for a token that can report this one',
-    '# run, read its item and ask you a question, for six hours. The desk takes the',
-    '# trade only from this file, named run.yml, on main. Do not rename this file.',
+    '# The desk dispatches this file with the start and the item. It runs as two',
+    '# jobs. The first, exchange, is the only one that may ask GitHub for an OpenID',
+    "# Connect token. It asks for one for this run, with the desk's address as the",
+    '# audience, and trades it at the desk for a pickup code that works once, for',
+    '# ten minutes. The desk takes the trade only from this file, named run.yml, on',
+    '# main. Do not rename this file.',
+    '#',
+    '# The second, run, is where the agent works. It hands the pickup code to the',
+    '# desk for a token that can report this one run, read its item and ask you a',
+    '# question, for six hours. It cannot ask GitHub for an identity token, and its',
+    "# checkout stores no credential. The GitHub token the agent holds is this",
+    "# workflow's own: this repository alone, to push a branch and open a pull",
+    '# request, and dead when the job ends.',
+    '#',
+    '# For the run to open its pull request, turn on "Allow GitHub Actions to create',
+    "# and approve pull requests\" in the repository's Settings, under Actions,",
+    '# General.',
     '#',
     '# When the run stops at a hold to ask you something, the job waits for your',
     '# answer on the desk and then carries on in the same session, for up to the',
@@ -292,29 +324,26 @@ export function runWorkflow() {
     '  group: run-${{ inputs.start }}',
     '  cancel-in-progress: false',
     '',
-    'permissions:',
-    '  id-token: write',
-    '  contents: write',
-    '  pull-requests: write',
+    '# Nothing for the workflow as a whole: each job names what it may do.',
+    'permissions: {}',
     '',
     'jobs:',
-    '  run:',
+    '  exchange:',
     '    runs-on: ubuntu-latest',
-    '    # The desk token lasts six hours; a GitHub-hosted job, at most as long.',
-    '    timeout-minutes: 360',
+    '    timeout-minutes: 5',
+    '    # The one job that may ask GitHub for an identity token, and all it may do.',
+    '    permissions:',
+    '      id-token: write',
+    '    outputs:',
+    '      pickup: ${{ steps.trade.outputs.pickup }}',
     '    steps:',
-    `      - uses: ${CHECKOUT_ACTION}`,
-    '        with:',
-    '          fetch-depth: 0',
-    '',
-    '      - name: Trade the run token at the desk',
-    '        id: desk',
+    '      - name: Ask the desk for a pickup code',
+    '        id: trade',
     '        env:',
     '          # The desk this repository reports to, from the repository variable',
     '          # DESK_URL as sync.yml reads it, so no file here names one desk.',
     '          DESK_URL: ${{ vars.DESK_URL }}',
     '          START: ${{ inputs.start }}',
-    '          REPOSITORY: ${{ github.repository }}',
     '        run: |',
     ...deskGuard('the desk was not asked'),
     '          ID_TOKEN=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$DESK_URL" | jq -r \'.value // empty\') || true',
@@ -330,19 +359,113 @@ export function runWorkflow() {
     '            --request POST "$DESK_URL/api/github/run-token" \\',
     '            --header "authorization: Bearer $ID_TOKEN" \\',
     "            --header 'content-type: application/json' \\",
-    "            --data \"$(jq -cn --arg start \"$START\" '{start: $start}')\") || code=\"000\"",
+    "            --data \"$(jq -cn --arg start \"$START\" '{start: $start, pickup: true}')\") || code=\"000\"",
     '',
     '          if [ "$code" != "200" ]; then',
     '            echo "The desk answered $code:"',
     '            cat run-token.json || true',
     '            echo',
-    '            echo "::error::The desk gave this run no token (it answered $code), so the work was not started. A 404 means the start was claimed already or ran out; press Start with agent again."',
+    '            echo "::error::The desk gave this run no pickup code (it answered $code), so the work was not started. A 404 means the start was claimed already or ran out; press Start with agent again."',
     '            rm -f run-token.json',
     '            exit 1',
     '          fi',
     '',
-    "          TOKEN=$(jq -r '.token' run-token.json)",
+    '          # The answer is not printed: a desk from before the pickup answers a',
+    '          # token here, and no code.',
+    "          PICKUP=$(jq -r '.pickup // empty' run-token.json)",
+    '          rm -f run-token.json',
+    '          if ! [[ "$PICKUP" =~ ^[A-Za-z0-9_-]+$ ]]; then',
+    '            echo "::error::The desk answered 200 with no pickup code, so the work was not started. The desk may be older than this run.yml; press Start with agent again once it is deployed."',
+    '            exit 1',
+    '          fi',
+    '',
+    '          # Not masked: GitHub drops a masked job output. The code works once,',
+    '          # for ten minutes.',
+    '          echo "pickup=$PICKUP" >> "$GITHUB_OUTPUT"',
+    '',
+    '  run:',
+    '    needs: exchange',
+    '    runs-on: ubuntu-latest',
+    '    # The desk token lasts six hours; a GitHub-hosted job, at most as long.',
+    '    timeout-minutes: 360',
+    '    # A branch and a pull request, and nothing more.',
+    '    permissions:',
+    '      contents: write',
+    '      pull-requests: write',
+    '    steps:',
+    `      - uses: ${CHECKOUT_ACTION}`,
+    '        with:',
+    '          fetch-depth: 0',
+    '          persist-credentials: false',
+    '',
+    '      - name: Fetch the alydash plugin at its release',
+    '        run: |',
+    `          git clone --quiet --depth 1 --branch plugin-v${PLUGIN_VERSION} ${PLUGIN_MARKETPLACE} "$RUNNER_TEMP/alydash-plugin"`,
+    '',
+    '      - name: Collect the run token with the pickup code',
+    '        id: desk',
+    '        env:',
+    '          DESK_URL: ${{ vars.DESK_URL }}',
+    '          PICKUP: ${{ needs.exchange.outputs.pickup }}',
+    '          REPOSITORY: ${{ github.repository }}',
+    '        run: |',
+    ...deskGuard('the run token was not collected'),
+    '          if [ -z "$PICKUP" ]; then',
+    '            echo "::error::The exchange job handed this job no pickup code, so the work was not started. Start the run again from the desk."',
+    '            exit 1',
+    '          fi',
+    '',
+    '          # Up to three tries, five seconds apart, and a next one only when the',
+    '          # desk could not be reached (000) or failed (a 5xx other than 503): a',
+    '          # code that never reached the desk is still good. A spent code answers',
+    '          # 404, so a second try can collect no second token. A 503 is the desk',
+    '          # saying the code was good, is now spent, and no token could be made.',
+    '          try=1',
+    '          while true; do',
+    '            code=$(curl --silent --show-error --max-time 60 \\',
+    "              --output run-token.json --write-out '%{http_code}' \\",
+    '              --request POST "$DESK_URL/api/github/run-pickup" \\',
+    "              --header 'content-type: application/json' \\",
+    "              --data \"$(jq -cn --arg pickup \"$PICKUP\" '{pickup: $pickup}')\") || code=\"000\"",
+    '',
+    '            case "$code" in',
+    '              503) break ;;',
+    '              000|5[0-9][0-9]) ;;',
+    '              *) break ;;',
+    '            esac',
+    '            if [ "$try" -ge 3 ]; then',
+    '              break',
+    '            fi',
+    '            echo "The desk answered $code on try $try of 3; trying again in 5 seconds."',
+    '            rm -f run-token.json',
+    '            sleep 5',
+    '            try=$((try + 1))',
+    '          done',
+    '',
+    '          if [ "$code" != "200" ]; then',
+    '            echo "The desk answered $code:"',
+    '            cat run-token.json || true',
+    '            echo',
+    '            if [ "$code" = "404" ]; then',
+    '              echo "::error::The desk refused this run\'s pickup code (it answered 404): the code was already used or has lapsed, so the work was not started. Start the run again from the desk."',
+    '            elif [ "$code" = "429" ]; then',
+    '              echo "::error::The desk is taking no more requests from this runner\'s address for now (it answered 429). The pickup code was not read and is still good for the rest of its ten minutes: use \\"Re-run failed jobs\\" in a few minutes rather than starting the run again."',
+    '            elif [ "$try" -gt 1 ]; then',
+    '              echo "::error::The desk gave this run no token in $try tries (the last answered $code), so the work was not started. Start the run again from the desk."',
+    '            else',
+    '              echo "::error::The desk gave this run no token (it answered $code), so the work was not started. Start the run again from the desk."',
+    '            fi',
+    '            rm -f run-token.json',
+    '            exit 1',
+    '          fi',
+    '',
+    "          TOKEN=$(jq -r '.token // empty' run-token.json)",
     '          echo "::add-mask::$TOKEN"',
+    '          if [ -z "$TOKEN" ]; then',
+    '            echo "::error::The desk answered 200 with no token, so the work was not started. Start the run again from the desk."',
+    '            rm -f run-token.json',
+    '            exit 1',
+    '          fi',
     '',
     '          # Where the plugin keeps its connection, so its hook reports this run',
     '          # on Now with the token the desk minted for it.',
@@ -368,10 +491,6 @@ export function runWorkflow() {
     '          } >> "$GITHUB_OUTPUT"',
     '          rm -f run-token.json',
     '',
-    '      - name: Fetch the alydash plugin at its release',
-    '        run: |',
-    `          git clone --quiet --depth 1 --branch plugin-v${PLUGIN_VERSION} ${PLUGIN_MARKETPLACE} "$RUNNER_TEMP/alydash-plugin"`,
-    '',
     '      - name: Run the start in Claude Code',
     `        uses: ${CLAUDE_CODE_ACTION}`,
     '        env:',
@@ -383,6 +502,8 @@ export function runWorkflow() {
     '          ALYDASH_CREDENTIALS: ${{ steps.desk.outputs.credentials }}',
     '        with:',
     '          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}',
+    "          # The workflow's own token, so the action asks GitHub for no other.",
+    '          github_token: ${{ github.token }}',
     '          plugin_marketplaces: ${{ runner.temp }}/alydash-plugin',
     `          plugins: ${PLUGIN_NAME}`,
     '          prompt: ${{ steps.desk.outputs.prompt }}',
@@ -396,6 +517,8 @@ export function runWorkflow() {
     '          ALYDASH_RUN_BUDGET: ${{ steps.desk.outputs.budget }}',
     '          ALYDASH_CREDENTIALS: ${{ steps.desk.outputs.credentials }}',
     '          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}',
+    '          # The same token the action held, for gh in the resumed session.',
+    '          GH_TOKEN: ${{ github.token }}',
     '          SESSION: ${{ steps.desk.outputs.session }}',
     '          UNTIL: ${{ steps.desk.outputs.until }}',
     '        run: |',
@@ -660,6 +783,10 @@ export async function status({
     } else if (file.path === TEMPLATE_FILE) lines.push(`Your own: ${file.path}, and it has the "What you'll notice" section.`);
     else lines.push(`Your own: ${file.path} (this command did not write it, so it was not checked)`);
   }
+  // ALYDAS-710. Said wherever setup's run.yml is, level or stale, and not
+  // counted: this command cannot tell whether the setting is on.
+  const runFile = files.some((file) => file.path === RUN_FILE) ? existing(join(root, RUN_FILE)) : null;
+  if (runFile !== null && runFile.kind === 'file' && startsOurs(runFile.text)) lines.push(PULL_REQUEST_SETTING_UNREAD);
   // ALYDAS-391. planFor leaves sync.yml out for a desk on this laptop, so the
   // loop above never names it, and without this a repository that can never
   // sync would read as having nothing missing.
@@ -742,6 +869,9 @@ export async function setup({
         : `Could not set the repository variable ${DESK_VARIABLE}, ${readBy} (the GitHub CLI, gh, is not installed or not signed in). Set it with: gh variable set ${DESK_VARIABLE} --repo ${repo} --body ${oneLine(desk)}`,
     );
   }
+  // ALYDAS-710. With setup's run.yml in the repository, the setting its
+  // agent's pull request needs.
+  if (done.some((one) => one.path === RUN_FILE && one.state !== 'kept')) lines.push(PULL_REQUEST_SETTING);
   // ALYDAS-391. For a desk on this laptop, the one sentence that says why no
   // sync workflow was written, in place of when the board syncs: it never
   // does from here.

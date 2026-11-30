@@ -6,6 +6,8 @@ export const CLAIM_TIMEOUT_MS: number;
 export const CLAIM_MIN_MS: number;
 export const CLAIM_BACKOFF_MS: number;
 export const RUNNER_TICK_MS: number;
+export const ACK_WINDOW_MS: number;
+export const ACK_RETRY_MS: number;
 export const NOT_A_REPO: string;
 export const NOT_CONNECTED: string;
 export const RECONNECT: string;
@@ -21,10 +23,19 @@ export function repoKey(repo: string): string;
 export function startOf(json: unknown): TakenStart | null;
 export function worktreePath(root: string, startId: string): string;
 export function claudeArgs(prompt: string, sessionId: string): string[];
+// ALYDAS-711: the session's environment is a named list.
+export const SESSION_ENV: readonly string[];
+export const REFUSED_ENV: readonly string[];
+export function refusedEnv(base: Readonly<Record<string, string | undefined>> | null | undefined): string[];
+export const WORKER_KNOBS: readonly string[];
+export function workerEnv(base: Readonly<Record<string, string | undefined>>): Record<string, string>;
 export function claudeEnv(
   base: Readonly<Record<string, string | undefined>>,
-  given: { credentials: string; start: TakenStart },
-): Record<string, string | undefined>;
+  given: { credentials: string; start: Pick<TakenStart, 'id' | 'item' | 'budgetUsd'>; desk: string },
+): Record<string, string>;
+// ALYDAS-511: the worker acknowledges, then launches.
+export type AckOutcome = 'launch' | 'refused' | 'retry' | 'drop';
+export function ackOutcome(status: number | null, json?: unknown): AckOutcome;
 export function firstDelivery(seen: Readonly<Record<string, unknown>> | null | undefined, id: string): boolean;
 export function runEnded(state: unknown): boolean;
 export function claimEnds(reply: { status: number } | null | undefined): boolean;
