@@ -35,6 +35,8 @@ import { readMergeNotes, shipsTrailer } from '../templates/merge-notes.mjs';
 import { hasWork, isLive, isRevoked, markRevoked, pickCredential, pluginDataDir, sendsHeartbeat } from './lib/credentials.mjs';
 import { connectionOf, deskRefusal, deskUrl, probeConnection } from './lib/desk.mjs';
 import { repoOf } from './lib/repo.mjs';
+import { WRAP_UP_FOLLOWS } from './lib/carry-on.mjs';
+import { SESSION_LIMITS } from './lib/runner.mjs';
 import { HEADING, SYNC_FILE, TEMPLATE_FILE, existing, onThisLaptop } from './lib/setup-state.mjs';
 
 const TEMPLATES = join(dirname(fileURLToPath(import.meta.url)), '..', 'templates');
@@ -273,6 +275,35 @@ const PLUGIN_VERSION = JSON.parse(readFileSync(join(dirname(fileURLToPath(import
 // workflow's own token, which is what the agent pushes and opens its pull
 // request with. The carry step is handed that token as GH_TOKEN, because the
 // action sets it for its own step alone.
+//
+// ALYDAS-752, S1. Both steps that run a session hand it Claude Code's two Bash
+// time limits at 30 minutes, the values the laptop worker sets
+// (lib/runner.mjs SESSION_LIMITS): nobody is at the keyboard, and without
+// them a command of the session's is stopped at 600 seconds.
+//
+// ALYDAS-752 and ALYDAS-753, S3. The job's last step, `if: always()`, is the
+// plugin's `runner.mjs wrap-up` (lib/wrap-up.mjs): it pushes what the session
+// committed and did not push, then closes a run the carry step left open
+// (`--leave-open`, so the closing beat says what origin has after the push),
+// and its exit is the job's: failed when the run ended with no pull request,
+// at no hold, and no person stopped it. It is handed the workflow's token as
+// GH_TOKEN, for the push and for gh, and no subscription secret.
+// ALYDAS-752, S3 follow-up. And both tell the session the job's last step
+// follows (lib/carry-on.mjs WRAP_UP_FOLLOWS), so its hook sends no ended beat
+// at SessionEnd and keeps its state and end record: that step closes the run
+// after the push, and reads a person's stop from what was kept. Not a secret.
+const wrapUpFollows = () => [
+  "          # The job's last step closes the run after it has pushed, so the",
+  '          # session does not close it when it ends.',
+  `          ${WRAP_UP_FOLLOWS}: "1"`,
+];
+
+const sessionLimits = () => [
+  '          # Nobody is at the keyboard, so a long command is given 30 minutes:',
+  '          # without these two Claude Code stops it at ten.',
+  ...Object.entries(SESSION_LIMITS).map(([name, value]) => `          ${name}: "${value}"`),
+];
+
 export function runWorkflow() {
   return [
     `${OURS} The desk starts agent work on an item here, on your`,
@@ -299,6 +330,13 @@ export function runWorkflow() {
     '# When the run stops at a hold to ask you something, the job waits for your',
     '# answer on the desk and then carries on in the same session, for up to the',
     "# token's six hours.",
+    '#',
+    '# Its last step runs whatever happened before it. It pushes any commit the',
+    "# session made and did not push, to the session's branch, or to a branch named",
+    '# alydash/<item>-<start> when the session left none of its own. It never forces',
+    '# a push and never pushes to the branch this job checked out. The job ends',
+    '# failed when the run ended with no pull request, unless it waits at a hold or',
+    '# you stopped it on the desk.',
     '#',
     '# The one secret it needs is CLAUDE_CODE_OAUTH_TOKEN: run `claude setup-token`',
     "# and add what it prints under the repository's Settings, Secrets and variables,",
@@ -512,6 +550,8 @@ export function runWorkflow() {
     '          ALYDASH_RUN_BUDGET: ${{ steps.desk.outputs.budget }}',
     '          ALYDASH_SESSION_TOKEN: ${{ steps.desk.outputs.token }}',
     '          ALYDASH_CREDENTIALS: ${{ steps.desk.outputs.credentials }}',
+    ...sessionLimits(),
+    ...wrapUpFollows(),
     '        with:',
     '          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}',
     "          # The workflow's own token, so the action asks GitHub for no other.",
@@ -530,6 +570,8 @@ export function runWorkflow() {
     '          ALYDASH_WORK_ITEM: ${{ inputs.item }}',
     '          ALYDASH_RUN_BUDGET: ${{ steps.desk.outputs.budget }}',
     '          ALYDASH_CREDENTIALS: ${{ steps.desk.outputs.credentials }}',
+    ...sessionLimits(),
+    ...wrapUpFollows(),
     '          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}',
     '          # The same token the action held, for gh in the resumed session.',
     '          GH_TOKEN: ${{ github.token }}',
@@ -541,7 +583,30 @@ export function runWorkflow() {
     '          # session with your answer.',
     '          PLUGIN="$RUNNER_TEMP/alydash-plugin"',
     `          command -v claude >/dev/null || npm install --global --silent @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}`,
-    '          node "$PLUGIN/plugin/scripts/runner.mjs" carry "$GITHUB_WORKSPACE" "$SESSION" --until "$UNTIL"',
+    "          # A run still open when it stops is left open: the next step pushes",
+    '          # first, then closes it.',
+    '          node "$PLUGIN/plugin/scripts/runner.mjs" carry "$GITHUB_WORKSPACE" "$SESSION" --until "$UNTIL" --leave-open',
+    '',
+    '      - name: Push the branch, then close the run',
+    '        # Whatever the steps before it did: a session that errored still has',
+    '        # its commits pushed.',
+    '        if: always()',
+    '        env:',
+    '          ALYDASH_URL: ${{ vars.DESK_URL }}',
+    '          ALYDASH_RUN_START: ${{ inputs.start }}',
+    '          ALYDASH_WORK_ITEM: ${{ inputs.item }}',
+    '          ALYDASH_CREDENTIALS: ${{ steps.desk.outputs.credentials }}',
+    "          # The workflow's own token: git is handed it for this step's fetch and",
+    '          # push alone, and gh asks GitHub for the pull request with it.',
+    '          GH_TOKEN: ${{ github.token }}',
+    '          SESSION: ${{ steps.desk.outputs.session }}',
+    '        run: |',
+    '          # Commits the session made and never pushed go to its branch, or to one',
+    '          # named alydash/<item>-<start> when it left none of its own. Then the',
+    '          # run is closed on the desk. The job ends failed when the run ended',
+    '          # with no pull request, at no hold, and nobody stopped it.',
+    '          PLUGIN="$RUNNER_TEMP/alydash-plugin"',
+    '          node "$PLUGIN/plugin/scripts/runner.mjs" wrap-up "$GITHUB_WORKSPACE" "$SESSION"',
     '',
   ].join('\n');
 }

@@ -27,6 +27,9 @@ export function claudeArgs(prompt: string, sessionId: string): string[];
 export const SESSION_ENV: readonly string[];
 export const REFUSED_ENV: readonly string[];
 export function refusedEnv(base: Readonly<Record<string, string | undefined>> | null | undefined): string[];
+// ALYDAS-752: Claude Code's two Bash time limits, which every session is given.
+export const BASH_TIME_LIMIT_MS: number;
+export const SESSION_LIMITS: Readonly<{ BASH_MAX_TIMEOUT_MS: string; BASH_DEFAULT_TIMEOUT_MS: string }>;
 export const WORKER_KNOBS: readonly string[];
 export function workerEnv(base: Readonly<Record<string, string | undefined>>): Record<string, string>;
 export function claudeEnv(

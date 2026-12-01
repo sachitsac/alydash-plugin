@@ -83,6 +83,8 @@ export type HeartbeatBody = {
   pushed?: boolean | null;
   // ALYDAS-524. On the Stop and the ended beat only, with the git facts.
   onDefault?: boolean | null;
+  // F4 of the ALYDAS-752 fix pass: on the runner's closing beat only, the pull request it found.
+  prUrl?: string;
 };
 
 export type SessionState = {

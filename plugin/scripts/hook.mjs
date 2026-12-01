@@ -62,6 +62,25 @@
 // connection) and the session's CLAUDE_ENV_FILE line stay. Nothing is sent,
 // so the laptop is not told what is sent, and no session file or watcher is
 // kept.
+//
+// ALYDAS-752, S2. At every Stop, and on any hook that hears a stop from the
+// desk, it writes the session's end record beside its state,
+// `sessions/<session>.last.json` (lib/carry-on.mjs endRecord): whether a
+// shell command of the session's own was still running, whether its reply
+// ended with the line a run that cannot finish is asked for, and whether the
+// run was stopped, capped or held over its budget. A runner reads it to
+// decide whether to resume the session. At SessionEnd, when the record says
+// the runner will carry the session on (or give up on it, which the runner
+// says on the run), no ended beat is sent and the state is left as it was,
+// not marked ended: the resumed session then beats as the same run, and the
+// runner sends the beat that closes it. A session that ended at a pipeline
+// hold ends its run as it always did.
+//
+// ALYDAS-752, S3 follow-up. The same at SessionEnd for a session whose job
+// said its last step follows (ALYDASH_RUN_WRAP_UP=1, which run.yml sets and
+// the laptop worker never does): no ended beat, and the state and the end
+// record kept, whatever the record says, a person's stop included. That step
+// pushes first and then closes the run, so the closing beat says pushed.
 
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -82,6 +101,8 @@ import {
 } from './lib/credentials.mjs';
 import { connectionOf, deskUrl, postJson, probeConnection } from './lib/desk.mjs';
 import { repoOf } from './lib/repo.mjs';
+import { endRecord, leavesOpen, leftForWrapUp } from './lib/carry-on.mjs';
+import { heldPhase } from './lib/runner.mjs';
 import { notSetUp, notSetUpNotice } from './lib/setup-state.mjs';
 import {
   DISCONNECTED_NOTICE,
@@ -93,6 +114,7 @@ import {
   decide,
   endedBeat,
   itemRetry,
+  runStartOf,
   sendsPrompt,
   switchedOffSentence,
   toldNow,
@@ -381,12 +403,39 @@ function print(output, notices) {
 // ALYDAS-388 Gate 8 W2 (credential run out, removed, or its store gone).
 //
 // ALYDAS-674, S1. And its builders' fact files and its flush's claim.
+// ALYDAS-752, S2. And its end record.
 function forgetSession(dataDir, sessionId) {
   const sessions = join(dataDir, 'sessions');
-  for (const name of [`${sessionId}.json`, `${sessionId}.end.json`, `${sessionId}.watch.json`, `${sessionId}.flush.json`]) {
+  for (const name of [`${sessionId}.json`, `${sessionId}.end.json`, `${sessionId}.watch.json`, `${sessionId}.flush.json`, `${sessionId}.last.json`]) {
     rmSync(join(sessions, name), { force: true });
   }
   rmSync(buildersDir(sessions, sessionId), { recursive: true, force: true });
+}
+
+// ALYDAS-752, S2. Whether the runner will carry this session on, or give up
+// on it, asked at SessionEnd of the end record its last Stop left. Only then
+// is the run's ledger read for a phase that waits on a hold (runner.mjs
+// ledgersIn, as `carry` reads it, in the worktree the session is in): a
+// session that ended at a hold left the hold's own command running, and ends
+// its run as it always did. A ledger that cannot be read is no hold, and the
+// runner, which reads it again, closes whatever the hook left open.
+//
+// ALYDAS-752, S3 follow-up. And whether the job's last step will close it:
+// the job said that step follows (lib/carry-on.mjs leftForWrapUp), which the
+// record need not agree to. Then a stopped run's state and end record stay
+// too, for that step to read the stop from.
+async function leftOpenAtEnd(record, state, sessionId, cwd, env) {
+  if (state === null || typeof state !== 'object' || state.sessionId !== sessionId) return false;
+  const mine = record !== null && typeof record === 'object' && record.session === sessionId ? record : null;
+  if (!leavesOpen(mine, { held: false }) && !leftForWrapUp(env, { held: false })) return false;
+  let held = false;
+  try {
+    const { ledgersIn } = await import('./runner.mjs');
+    held = heldPhase(ledgersIn((await git(cwd, ['rev-parse', '--show-toplevel'])) ?? cwd)) !== null;
+  } catch (error) {
+    say(`could not read the run's ledger: ${error instanceof Error ? error.message : 'unknown error'}`);
+  }
+  return leavesOpen(mine, { held }) || leftForWrapUp(env, { held });
 }
 
 // ALYDAS-674, S1. A subagent this session started (the SubagentStart hook):
@@ -639,6 +688,14 @@ async function hook(env) {
   if (event === 'PostToolUse' && recordBuilderFacts(event, input, { sessions, sessionId, describe })) flushFor();
 
   const before = readJson(stateFile);
+  // ALYDAS-752, S2. A session the runner is about to carry on does not end
+  // its run: no ended beat, and the state as its last Stop left it. Its
+  // watcher's claim goes as at any end, and the resumed session starts one.
+  const lastFile = join(sessions, `${sessionId}.last.json`);
+  if (event === 'SessionEnd' && (await leftOpenAtEnd(readJson(lastFile), before, sessionId, cwd, env))) {
+    rmSync(watchFile, { force: true });
+    return;
+  }
   // The session's tokens and cost, from its transcript, in its own try: a
   // transcript that cannot be read costs the session its numbers and no more.
   let usage = null;
@@ -716,6 +773,12 @@ async function hook(env) {
     // ALYDAS-674, S1. The ended beat has named them; nothing reads them again.
     rmSync(buildersDir(sessions, sessionId), { recursive: true, force: true });
     rmSync(join(sessions, `${sessionId}.flush.json`), { force: true });
+    // ALYDAS-752, S2. The end record of a session a runner started is the
+    // runner's to read and remove (it counts the carry-ons). Any other
+    // session's goes with its state, and so does one of a run that was
+    // stopped or never shown, which nothing carries on.
+    const record = readJson(lastFile);
+    if (typeof record?.start !== 'string' || state.stopped || state.capped) rmSync(lastFile, { force: true });
     return;
   }
 
@@ -737,6 +800,16 @@ async function hook(env) {
   state = applied.state;
   writePrivateJson(stateFile, state);
   if (applied.followUp === 'ended-beat') detach(endedBeat(state), false);
+  // ALYDAS-752, S2. What this Stop saw, for the runner; and on any other
+  // hook, that the run was stopped or turned away. In its own try: a record
+  // that cannot be written costs the session a carry-on and nothing else.
+  if (event === 'Stop' || state.stopped || state.capped) {
+    try {
+      writePrivateJson(lastFile, endRecord(input, state, { start: runStartOf(env), before: readJson(lastFile), now }));
+    } catch (error) {
+      say(`could not write the session's end record: ${error instanceof Error ? error.message : 'unknown error'}`);
+    }
+  }
 
   // Gate 8, D5: after the beat.
   if (event === 'SessionStart') exportCredentials(env, dataDir);

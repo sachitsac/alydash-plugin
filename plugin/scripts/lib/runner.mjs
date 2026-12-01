@@ -20,8 +20,9 @@
 //   4. on a 200, runs Claude Code there on the person's own subscription,
 //      `claude -p "<prompt>" --permission-mode auto --session-id <uuid>`,
 //      with a named list of variables and no more (ALYDAS-711): SESSION_ENV,
-//      what the person lists in ALYDASH_RUNNER_ENV, and the five the worker
-//      sets for the session's hooks and the pipeline (`claudeEnv`);
+//      what the person lists in ALYDASH_RUNNER_ENV, the five the worker
+//      sets for the session's hooks and the pipeline, and Claude Code's two
+//      Bash time limits at 30 minutes (`claudeEnv`);
 //   5. stops the process once the run has ended: the session's own hook
 //      records the desk's stop in its state file (lib/session.mjs
 //      applyReply, `stopped`), and `runEnded` reads it.
@@ -129,6 +130,21 @@ export const REFUSED_ENV = Object.freeze([
   'ALYDASH_SESSION_TOKEN', 'ALYDASH_CREDENTIALS', 'ALYDASH_RUN_START', 'ALYDASH_WORK_ITEM', 'ALYDASH_RUN_BUDGET', 'ALYDASH_URL',
 ]);
 
+// ALYDAS-752, S1. Nobody is at the keyboard of a session a runner started.
+// Claude Code stops a command of the session's at 600 seconds unless both of
+// its Bash time limits are raised (measured on 30 November 2026 with claude
+// 2.1.332: a 720 second command was stopped at 600, and finished with both at
+// 1800000). So every session is given both at 30 minutes, as values the
+// worker sets: they are not names on SESSION_ENV, and a value in the worker's
+// shell, or a name listed in ALYDASH_RUNNER_ENV, changes neither. setup.mjs
+// writes the same two into run.yml for a session on GitHub Actions. They are
+// not on REFUSED_ENV, which is the names that say who a session reports as.
+export const BASH_TIME_LIMIT_MS = 30 * 60 * 1000;
+export const SESSION_LIMITS = Object.freeze({
+  BASH_MAX_TIMEOUT_MS: String(BASH_TIME_LIMIT_MS),
+  BASH_DEFAULT_TIMEOUT_MS: String(BASH_TIME_LIMIT_MS),
+});
+
 const listedIn = (base) => String(base?.ALYDASH_RUNNER_ENV ?? '').split(',').map((name) => name.trim());
 
 // The names listed in ALYDASH_RUNNER_ENV that are refused, each once, in the
@@ -146,7 +162,8 @@ export function refusedEnv(base) {
 // Everything else the worker's shell holds is dropped, ALYDASH_SESSION_TOKEN
 // and ANTHROPIC_API_KEY among it. Then the five the worker sets, each from
 // the start and never inherited, so a value left in the person's shell never
-// names another start or desk:
+// names another start or desk, and the two Bash time limits (SESSION_LIMITS),
+// set last of all so nothing copied from the shell stands in their place:
 //
 //   ALYDASH_CREDENTIALS  where the plugin's credential store is (a path; the
 //                        skills read the token from it)
@@ -169,6 +186,7 @@ export function claudeEnv(base, { credentials, start, desk }) {
     ALYDASH_WORK_ITEM: start.item,
     ALYDASH_RUN_BUDGET: start.budgetUsd === null ? '' : String(start.budgetUsd),
     ALYDASH_URL: desk,
+    ...SESSION_LIMITS,
   };
 }
 

@@ -10,7 +10,7 @@
 //                          started carry on until they end
 //   work <job file> <nonce>
 //                          the worker, started by `start`, never by a person
-//   carry <worktree> <session> [--until <instant>] [--outcome <file>]
+//   carry <worktree> <session> [--until <instant>] [--outcome <file>] [--leave-open]
 //                          ALYDAS-127, S7: waits at the hold a session ended
 //                          at, then resumes that session with the answer, and
 //                          again at its next hold, until it ends at none. The
@@ -18,6 +18,13 @@
 //                          With --outcome, it files there how it ended (Gate 8,
 //                          G8C-4), so a carry that died is told from one that
 //                          ended.
+//   wrap-up <worktree> [<session>]
+//                          ALYDAS-752 and ALYDAS-753, S3: the last step of a
+//                          run's job on GitHub Actions. Pushes what the session
+//                          committed and did not push, closes a run still open
+//                          on the desk, and exits non-zero when the run ended
+//                          with no pull request, at no hold, and nobody
+//                          stopped it. The laptop worker never runs it.
 //
 // The worker holds no token: each turn of its loop reads credentials.json
 // again, as the hook's watcher does, for that turn's claim and the
@@ -50,12 +57,28 @@
 // of them (told.json). Then it removes the state file, so a SessionEnd that
 // comes late finds nothing to end. Only the sessions this worker began pass
 // this way; a session a person started by hand is never its to end.
+//
+// ALYDAS-752, S2. A headless session is over when its turn ends, so one that
+// ended its turn with a command of its own still running in the background
+// lost that command. `carry` now has a second reason to resume a session:
+// where it finds no hold, it reads the end record the session's hook left at
+// its last Stop (`sessions/<session>.last.json`, lib/carry-on.mjs) and, when
+// the rule says so, resumes the session with a prompt that says its turn
+// ended while the command ran and to check what it came to (lib/carry-on.mjs
+// carryOnPrompt); at most CARRY_ON_TRIES times.
+// The hook of a session about to be carried on sends no ended beat and keeps
+// its state, so the resumed session is the same run on the desk; whenever
+// carry stops, it sends the beat that closes a run still open (`closeRun`),
+// with the give-up line as its reply when it gave up. The plugin's data
+// folder is the folder of ALYDASH_CREDENTIALS, which the worker and run.yml
+// both set. The laptop worker starts a carry for this as it does at a hold.
 
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, closeSync, existsSync, openSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CARRY_ON_TRIES, GAVE_UP, carriedOn, carryOnPrompt, carryOnReason, closingBeat } from './lib/carry-on.mjs';
 import { CREDENTIALS_FILE, ensurePrivateDir, isLive, pickCredential, pluginDataDir, sendsHeartbeat, writePrivateJson } from './lib/credentials.mjs';
 import { deskUrl, postJson } from './lib/desk.mjs';
 import { repoOf } from './lib/repo.mjs';
@@ -93,9 +116,10 @@ import {
   startOf,
   worktreePath,
 } from './lib/runner.mjs';
-import { isAlive, startedOf } from './lib/watch.mjs';
+import { isAlive, pulseBody, startedOf } from './lib/watch.mjs';
 import { gitFacts } from './lib/outcome.mjs';
-import { SENDS_VERSION, diedBeat, runName } from './lib/session.mjs';
+import { SENDS_VERSION, diedBeat, endedBeat, runName, runStartOf } from './lib/session.mjs';
+import { branchFor, gitAuthEnv, withoutSecrets, wrapUpPlan } from './lib/wrap-up.mjs';
 
 const CLAIM_PATH = '/api/runner/laptop/claim';
 const CLAIMED_PATH = '/api/runner/laptop/claimed';
@@ -186,7 +210,7 @@ export async function stop({ env = process.env, dataArg, cwd = process.cwd() } =
 // The run ledgers in a worktree: `<root>/boards/<date>-<slug>.json`, the root
 // one or two folders down (`docs`, `docs/superpowers`), as the pipeline is
 // told it with `--root`. Each with its events, `<ledger>.events.jsonl`.
-function ledgersIn(worktree) {
+export function ledgersIn(worktree) {
   const dirs = (at) => {
     try {
       return readdirSync(at).filter((name) => !name.startsWith('.') && name !== 'node_modules' && statSync(join(at, name)).isDirectory());
@@ -227,6 +251,141 @@ function eventsOf(ledgerPath) {
 
 const heldKey = (held) => (held === null ? null : `${held.slug}:${held.n}:${held.attempt}`);
 
+// ---------------------------------------------------------------------------
+// ALYDAS-752, S2. The end record a session's hook left, and the beat that
+// closes a run nobody else will.
+
+const lastFileOf = (dataDir, session) => join(dataDir, 'sessions', `${session}.last.json`);
+
+// The session's end record, or null: none, or not this session's.
+function endRecordOf(dataDir, session) {
+  if (typeof dataDir !== 'string' || typeof session !== 'string' || !SESSION_ID.test(session)) return null;
+  const record = readJson(lastFileOf(dataDir, session));
+  return record !== null && typeof record === 'object' && !Array.isArray(record) && record.session === session ? record : null;
+}
+
+// The plugin's data folder as `carry` knows it: the folder of the store
+// ALYDASH_CREDENTIALS names (the worker sets it to its own data folder's, and
+// run.yml writes the store into the plugin's), else CLAUDE_PLUGIN_DATA. Null
+// when neither says.
+export function dataDirOf(env) {
+  const named = String(env.ALYDASH_CREDENTIALS ?? '').trim();
+  if (named !== '' && isAbsolute(named)) return dirname(named);
+  try {
+    return pluginDataDir(env);
+  } catch {
+    return null;
+  }
+}
+
+// The credential a session beat with: the caller's repository and desk, else
+// the ones its hook recorded at its start. Null when none is live or it may
+// not beat.
+async function entryOf(dataDir, state, worktree, repo, desk) {
+  const of = repo ?? (typeof state.repo === 'string' ? state.repo : typeof worktree === 'string' ? await repoOf(worktree) : null);
+  const entry = pickCredential(dataDir, of, { desk: desk ?? (typeof state.desk === 'string' ? state.desk : null) });
+  return isLive(entry) && sendsHeartbeat(entry) ? entry : null;
+}
+
+// Follow-up to S2. Before a carry-on, the desk is asked whether a person
+// stopped the run since the session's last Stop hook, which no hook was there
+// to hear. The ask is one pulse for the run (lib/watch.mjs pulseBody, the
+// watcher's): the desk stamps the run alive and changes nothing else, takes
+// no message on it, and answers stop once Stop was pressed. A desk that does
+// not answer, or fails (5xx), is asked ASK_TRIES times, ASK_RETRY_MS apart,
+// and then the session is resumed all the same: losing the work to a desk
+// that is down is worse than one resume, which the resumed session's first
+// hook stops if the run was stopped. Answers 'stop' or 'go'. The desk answers
+// a pulse stop or continue and never budget (runs' heartbeat.ts, the pulse).
+export const ASK_TRIES = 3;
+export const ASK_RETRY_MS = 1_000;
+async function askDesk(entry, state) {
+  for (let tries = 1; tries <= ASK_TRIES; tries += 1) {
+    const answer = await postJson(`${entry.desk}${HEARTBEAT_PATH}`, pulseBody(state), { token: entry.token }).catch(() => null);
+    if (answer !== null && !(answer.status >= 500 && answer.status <= 599)) {
+      const directive = answer.status >= 200 && answer.status < 300 ? answer.json?.directive : null;
+      return directive?.kind === 'stop' ? 'stop' : 'go';
+    }
+    if (tries < ASK_TRIES) await sleep(ASK_RETRY_MS);
+  }
+  return 'go';
+}
+
+// As the hook does on hearing a stop: the session's state and its end record
+// say stopped.
+function markStopped(dataDir, session, state) {
+  writePrivateJson(join(dataDir, 'sessions', `${session}.json`), { ...state, stopped: true });
+  const record = endRecordOf(dataDir, session);
+  if (record !== null) writePrivateJson(lastFileOf(dataDir, session), { ...record, stopped: true });
+}
+
+// The reply the job's last step closes the run with when `carry --leave-open`
+// gave up: the give-up line, else null. Read off the end record carry left.
+export function gaveUpReplyOf(dataDir, session) {
+  return endRecordOf(dataDir, session)?.gaveUp === true ? GAVE_UP : null;
+}
+
+// Ends on the desk the run of a session that is over and whose run is still
+// open there: its state file is still in sessions/, with no SessionEnd
+// recorded in it and no ended beat waiting to go. The beat is the session's
+// last, ended (lib/carry-on.mjs closingBeat), with the git facts of its
+// worktree read as the hook reads them, once the laptop has been told of
+// them, and `reply` as the run's last reply when there is one to say. Then
+// the session's files go, so a SessionEnd that comes late finds nothing to
+// end. Answers null when there was nothing to end or nothing to send it
+// with, else the desk's status (null when the beat did not reach it).
+//
+// F3 of the fix pass after Gate 8. With `afterStop`, a run a person stopped
+// is told too (lib/carry-on.mjs closingBeat), so the job's last step can say
+// after its push what origin has of a stopped run.
+//
+// F4. `prUrl` is the address of the run's pull request, when one was found:
+// the text, or a function that asks for it, called only once there is a beat
+// to send.
+export async function closeRun({ dataDir, session, worktree, start = null, reply = null, repo = null, desk = null, afterStop = false, prUrl = null }) {
+  if (typeof session !== 'string' || !SESSION_ID.test(session)) return null;
+  const sessions = join(dataDir, 'sessions');
+  const stateFile = join(sessions, `${session}.json`);
+  if (existsSync(join(sessions, `${session}.end.json`))) return null;
+  const state = readJson(stateFile);
+  if (state === null || state.sessionId !== session) return null;
+  const told = Number(readJson(join(dataDir, 'told.json'))?.sends) >= SENDS_VERSION;
+  const facts =
+    told && typeof worktree === 'string'
+      ? await gitFacts(worktree, (dir, args) => git(dir, args, 3_000).then((said) => (said.ok ? said.out : null)), {
+          startHead: typeof state.startHead === 'string' ? state.startHead : null,
+          // Gate 8 (G8W2): as the hook reads it.
+          startOrigin: typeof state.startOrigin === 'string' ? state.startOrigin : null,
+          since: Number.isFinite(state.startedAt) ? state.startedAt : null,
+        })
+      : null;
+  if (closingBeat(state, facts, start, reply, { afterStop }) === null) return null;
+  const body = closingBeat(state, facts, start, reply, { afterStop, prUrl: typeof prUrl === 'function' ? await prUrl().catch(() => null) : prUrl });
+  const entry = await entryOf(dataDir, state, worktree, repo, desk);
+  if (entry === null) return null;
+  const answer = await postJson(`${entry.desk}${HEARTBEAT_PATH}`, body, { token: entry.token }).catch(() => null);
+  for (const name of [`${session}.json`, `${session}.watch.json`, `${session}.last.json`]) rmSync(join(sessions, name), { force: true });
+  return { status: answer === null ? null : answer.status };
+}
+
+// F5 of the fix pass after Gate 8. What became of a beat sent to end a run,
+// said as it happened: ended there on a 2xx, the desk's answer when it
+// refused, and when it could not be reached, that it was tried.
+function endedThere(what, who, status) {
+  if (status === null) return `${what}; ${who} tried to end it there, and the desk could not be reached.`;
+  if (status >= 200 && status < 300) return `${what}, so ${who} ended it there (${status}).`;
+  return `${what}; ${who} tried to end it there, and the desk answered ${status}.`;
+}
+
+// F3. What became of the beat that tells the desk, after the push, what
+// origin has of a run that was stopped and ended already.
+function toldThere(status) {
+  const what = 'The run was stopped on the desk before this step';
+  if (status === null) return `${what}; this step tried to tell the desk what origin now has, and the desk could not be reached.`;
+  if (status >= 200 && status < 300) return `${what}, so this step told the desk what origin now has (${status}).`;
+  return `${what}; this step tried to tell the desk what origin now has, and the desk answered ${status}.`;
+}
+
 // A child in the foreground, its output on ours. With `until`, ended at that
 // instant: answers whether it was.
 function foreground(command, args, { cwd, env, until = null }) {
@@ -262,11 +421,46 @@ function foreground(command, args, { cwd, env, until = null }) {
 // Gate 8 fix (G8C-4). With `outcome`, how it ended is filed there, with this
 // process's pid, before it returns: the worker reads it to tell a carry that
 // ended (nothing follows) from one that died at the hold (it waits again).
-export async function carry({ worktree, session, until = null, env = process.env, outcome = null }) {
+//
+// ALYDAS-752, S2. At no hold, the session's end record decides: a session a
+// runner started whose last Stop had a command of its own still running is
+// resumed, told that the command died with it, and the loop goes round, since
+// the resumed session may end at a hold, end for good, or end once more with
+// its command running. However it stops carrying, a run still open on the
+// desk is closed first (`closeRun`), and the end record goes.
+//
+// Follow-up. Before each carry-on the desk is asked whether the run was
+// stopped (`askDesk`): a stop means no resume, and the run is ended as the
+// hook ends a stopped one, its last beat, ended, with the state and the
+// record marked stopped. With `leaveOpen` (`--leave-open`, for a job whose
+// last step pushes and then closes the run itself), carry does all of this
+// but the closing: a run still open stays open, its state and its end record
+// stay, a give-up is written on the record (`gaveUp`, read by
+// `gaveUpReplyOf`), and one line says the run was left open.
+export async function carry({ worktree, session, until = null, env = process.env, outcome = null, leaveOpen = false }) {
   const lines = [];
+  // F6 of the fix pass after Gate 8. A resume is said as it happens, before
+  // the session runs, and is not kept among the lines carry ends with: main
+  // prints those, so a line kept there as well was printed twice.
+  const say = (line) => process.stdout.write(`${line}\n`);
   const holdEnv = { ...env, CLAUDE_CODE_SESSION_ID: session };
+  const dataDir = dataDirOf(env);
   let last = null;
-  const ends = (ended, line) => {
+  const ends = async (ended, line, reply = null, prUrl = null) => {
+    if (dataDir !== null && leaveOpen) {
+      const record = endRecordOf(dataDir, session);
+      if (reply !== null && record !== null) writePrivateJson(lastFileOf(dataDir, session), { ...record, gaveUp: true });
+      const state = SESSION_ID.test(session) ? readJson(join(dataDir, 'sessions', `${session}.json`)) : null;
+      if (closingBeat(state, null) !== null) lines.push("The session's run is still open on the desk, and is left open for the job's last step to close.");
+    } else if (dataDir !== null) {
+      try {
+        const closed = await closeRun({ dataDir, session, worktree, start: runStartOf(env), reply, desk: pinnedDesk(env), prUrl });
+        if (closed !== null) lines.push(endedThere("The session's run was still open on the desk", 'the runner', closed.status));
+      } catch (error) {
+        lines.push(`The runner could not end the session's run on the desk: ${errorText(error)}`);
+      }
+      if (SESSION_ID.test(session)) rmSync(lastFileOf(dataDir, session), { force: true });
+    }
     if (outcome !== null) {
       try {
         writePrivateJson(outcome, { pid: process.pid, ended, at: Date.now() });
@@ -276,7 +470,46 @@ export async function carry({ worktree, session, until = null, env = process.env
   };
   for (;;) {
     const held = heldPhase(ledgersIn(worktree));
-    if (held === null) return ends('no-hold', 'The session ended at no hold, so there is nothing to wait for.');
+    if (held === null) {
+      const record = dataDir === null ? null : endRecordOf(dataDir, session);
+      const why = carryOnReason(record, { held: false });
+      if (why === 'gave-up') return ends('gave-up', GAVE_UP, GAVE_UP);
+      if (why !== 'resume') return ends('no-hold', 'The session ended at no hold, so there is nothing to wait for.');
+      // Follow-up. A Stop pressed since the session's last Stop hook.
+      const stateFile = join(dataDir, 'sessions', `${session}.json`);
+      const state = readJson(stateFile);
+      const entry = state !== null && state.sessionId === session && typeof state.run === 'string' ? await entryOf(dataDir, state, worktree, null, pinnedDesk(env)) : null;
+      const said = entry === null ? 'go' : await askDesk(entry, state);
+      if (said === 'stop') {
+        // As the hook does on hearing a stop: the state and the record say
+        // stopped, and the desk is told the run ended.
+        markStopped(dataDir, session, state);
+        await postJson(`${entry.desk}${HEARTBEAT_PATH}`, endedBeat(state), { token: entry.token }).catch(() => null);
+        if (!leaveOpen) for (const name of [`${session}.json`, `${session}.watch.json`]) rmSync(join(dataDir, 'sessions', name), { force: true });
+        return ends('stopped', 'The run was stopped on the desk, so the session is not resumed.');
+      }
+      // F2 of the fix pass after Gate 8. A session that opened its pull
+      // request and left a command of its own running (a dev server)
+      // delivered, and is not resumed for it. GitHub is asked as the job's
+      // last step asks it (`pullRequestFor`), for the session's own branch;
+      // when gh is not there or cannot answer, the session is resumed as before.
+      // F8d: only a pull request that counts, on a branch that is the run's
+      // (`sessionPullRequest`). With no start known, GitHub is not asked and
+      // the session is resumed, as before the first fix pass.
+      const delivered = await sessionPullRequest(worktree, env, { dataDir, session, unknownStart: 'skip' });
+      if (delivered.start.at === null && !lines.includes(CARRY_START_UNKNOWN)) lines.push(CARRY_START_UNKNOWN);
+      if (delivered.unsaid === true && !lines.includes(FIELDS_MISSING)) lines.push(FIELDS_MISSING);
+      if (delivered.pullRequest === true) {
+        return ends('delivered', 'The session has a pull request already, so it is not resumed for the command it left running.', null, delivered.url);
+      }
+      // Counted on the record before the session runs, so a carry that dies
+      // mid-way and is started again does not resume on the same end twice.
+      const next = carriedOn(record);
+      writePrivateJson(lastFileOf(dataDir, session), next);
+      say(`The session ended with a command of its own still running; resuming session ${session} (carry-on ${next.tries} of ${CARRY_ON_TRIES}).`);
+      await foreground('claude', resumeArgs(carryOnPrompt(record), session), { cwd: worktree, env });
+      continue;
+    }
     if (heldKey(held) === last) {
       return ends('held-again', `Phase ${held.n} is held again on the same question after the session resumed, so the runner stops here.`);
     }
@@ -294,10 +527,391 @@ export async function carry({ worktree, session, until = null, env = process.env
       return ends('unanswered', `The hold on phase ${held.n} ended with no answer to carry on with, so the session is not resumed.`);
     }
     const prompt = answerPrompt(outcome, held.n, lastDecision(eventsOf(ledger.path), held.n));
-    lines.push(`Phase ${held.n} was answered on the desk; resuming session ${session}.`);
-    process.stdout.write(`${lines.at(-1)}\n`);
+    say(`Phase ${held.n} was answered on the desk; resuming session ${session}.`);
+    // ALYDAS-752, S2. The end record there is of the turn that ended at this
+    // hold (the hold's own command was what it left running): it is not acted
+    // on once the session has been resumed past it.
+    const before = dataDir === null ? null : endRecordOf(dataDir, session);
+    if (before !== null) writePrivateJson(lastFileOf(dataDir, session), { ...before, used: true });
     await foreground('claude', resumeArgs(prompt, session), { cwd: worktree, env });
   }
+}
+
+// ---------------------------------------------------------------------------
+// ALYDAS-752 and ALYDAS-753, S3. The last step of a run's job on GitHub
+// Actions, which run.yml runs whatever the steps before it did. The rules
+// are lib/wrap-up.mjs's.
+
+// A command to its end: whether it succeeded, and what it printed.
+function ran(command, args, { cwd, env, timeout = 60_000 }) {
+  return new Promise((resolve) => {
+    execFile(command, args, { cwd, env, timeout }, (error, stdout, stderr) => {
+      resolve({ ok: !error, out: String(stdout ?? '').trim(), err: String(stderr ?? '').trim() });
+    });
+  });
+}
+
+// The job's checkout stores no credential, so the two commands that talk to
+// origin are handed GH_TOKEN in their own environment (lib/wrap-up.mjs
+// gitAuthEnv): it is written to no file and is in no argument. Origin's
+// address is read only to know its host and is never printed: the action
+// leaves a token of its own in it. Nothing git or gh said is printed but one
+// line of a refused push, with every secret taken out.
+//
+//   1. What origin has is fetched, so the count below is true of now. When
+//      that fails, what this checkout last saw of origin stands.
+//   2. The branches (`runBranches`): HEAD's (`branchFor`: the session's own,
+//      or a name made from the item and the start when HEAD is detached or on
+//      the branch the job checked out (GITHUB_REF_NAME) or origin's default),
+//      and, F1 of the fix pass after Gate 8, every other local branch the
+//      session committed on and left.
+//   3. The pushes, never forced, each under its branch's own name:
+//      `git push origin <ref>:refs/heads/<branch>`.
+//   4. Whether a pull request exists for any branch the run has on origin,
+//      asked of gh with the same token (`pullRequestFor`). A gh that fails is
+//      "not known", which does not fail the job once a branch is on origin.
+//   5. Then the run, when it is still open on the desk and at no hold, is
+//      closed (`closeRun`): its beat reads the git facts after the push, and
+//      carries the give-up line when carry gave up.
+//
+// The last line printed is the verdict, and the code is the job's.
+export async function wrapUp({ worktree, session = '', env = process.env }) {
+  const lines = [];
+  const token = String(env.GH_TOKEN ?? '').trim();
+  const local = async (args) => {
+    const said = await git(worktree, args, 30_000);
+    return said.ok ? said.out : null;
+  };
+  const withToken = { ...env, GIT_TERMINAL_PROMPT: '0', ...gitAuthEnv(await local(['remote', 'get-url', 'origin']), token, env) };
+  const toOrigin = (args) => ran('git', ['-C', worktree, ...args], { env: withToken, timeout: 120_000 });
+
+  await toOrigin(['fetch', '--quiet', 'origin']);
+  const originHead = await local(['symbolic-ref', '--short', '-q', 'refs/remotes/origin/HEAD']);
+  const dataDir = dataDirOf(env);
+  const named = dataDir !== null && SESSION_ID.test(session);
+  // F8d. When the run started, so that only its own branches are pushed and
+  // asked about (`runBranches`), and only a pull request that counts is.
+  const started = await runStartedAt(local, { dataDir: named ? dataDir : null, session });
+  if (started.at === null) lines.push(START_UNKNOWN);
+  const { head, also } = await runBranches(local, {
+    defaults: [originHead === null ? null : originHead.replace(/^origin\//, ''), String(env.GITHUB_REF_NAME ?? '').trim() || null],
+    item: env.ALYDASH_WORK_ITEM,
+    start: env.ALYDASH_RUN_START,
+    since: started.at,
+  });
+  const branch = head.branch;
+
+  const held = heldPhase(ledgersIn(worktree)) !== null;
+  let state = named ? readJson(join(dataDir, 'sessions', `${session}.json`)) : null;
+  // Gate 6 residuals. A Stop pressed after the session's last hook, on a run
+  // carry did not carry on (it asks only before a resume), was heard by
+  // nothing. So the desk is asked once more, as carry asks it (`askDesk`, with
+  // its bounded retry), about a run still open there and at no hold: a stop is
+  // marked as carry marks it, so the job ends green, and the run is closed as
+  // a stopped run is, after the push. A desk that cannot be reached leaves it
+  // to the files, as before.
+  const open = named && !held && state?.sessionId === session && typeof state.run === 'string' && state.stopped !== true && state.ended !== true && state.capped !== true;
+  const asking = open ? await entryOf(dataDir, state, worktree, null, pinnedDesk(env)) : null;
+  const heardStop = asking !== null && (await askDesk(asking, state)) === 'stop';
+  if (heardStop) {
+    markStopped(dataDir, session, state);
+    state = readJson(join(dataDir, 'sessions', `${session}.json`));
+  }
+  const facts = {
+    branch,
+    ahead: head.ahead,
+    onOrigin: head.onOrigin,
+    headOld: head.old ?? 0,
+    also,
+    held,
+    // A stop the session's hook heard, or carry at its ask: on the state it
+    // kept, or on the end record.
+    stopped: (state?.sessionId === session && state.stopped === true) || (named && endRecordOf(dataDir, session)?.stopped === true),
+    gaveUpReply: named ? gaveUpReplyOf(dataDir, session) : null,
+  };
+  // F1. Each branch with commits origin lacks, HEAD's first, under its own
+  // name, never forced; then GitHub is asked about every branch the run has
+  // on origin, so a run whose HEAD moved off its branch is still found.
+  const refused = [];
+  for (const one of wrapUpPlan({ ...facts, pullRequest: false }).pushes) {
+    const pushed = await toOrigin(['push', '--quiet', 'origin', `${one.from}:refs/heads/${one.branch}`]);
+    if (pushed.ok) continue;
+    refused.push(one.branch);
+    // The line that says why: git's own error, or the ref it rejected.
+    const said = pushed.err.split('\n').map((line) => line.trim()).filter((line) => line !== '');
+    const why = withoutSecrets(said.find((line) => /^(fatal|error): |\[(remote )?rejected\]/.test(line)) ?? said[0] ?? '', token).slice(0, 300);
+    if (why !== '') lines.push(`git refused the push: ${why}`);
+  }
+  const delivered = (one) => one.onOrigin === true || (Number.isInteger(one.ahead) && one.ahead > 0 && !refused.includes(one.branch));
+  // F8d. Only the run's branches: HEAD's when it is the run's (or, with no
+  // start known, as before), and each other one of the run's on origin.
+  // Third pass (G1): a branch whose push was refused is never asked about,
+  // so it is never the source of the address. And a pull request counts only
+  // when its head is the branch's tip as it stands after the push.
+  const asked = [...(head.runs && !refused.includes(branch) ? [branch] : []), ...also.filter((one) => delivered(one) && !refused.includes(one.branch)).map((one) => one.branch)].filter(
+    (one, at, all) => all.indexOf(one) === at,
+  );
+  const fromOf = new Map([[branch, head.from ?? 'HEAD'], ...also.map((one) => [one.branch, one.from])]);
+  const { pullRequest, url: prUrl, unsaid } = await pullRequestFor(worktree, asked, env, { since: started.at, tipOf: (one) => local(['rev-parse', '--verify', '--quiet', `${fromOf.get(one) ?? `refs/heads/${one}`}^{commit}`]) });
+  if (unsaid) lines.push(FIELDS_MISSING);
+  const plan = wrapUpPlan({ ...facts, pullRequest, ...(refused.length > 0 ? { pushFailed: refused } : {}) });
+  if (plan.close && named) {
+    try {
+      const start = runStartOf(env);
+      if (heardStop || facts.stopped) {
+        // F3 of the fix pass after Gate 8. A stopped run is told the git facts
+        // of after the push too: its last beat, ended, with what origin now
+        // has. A stop this step heard ends the run with it; a stop heard
+        // before (the hook's, or carry's) already ended it with the facts of
+        // before the push, and the desk takes a beat for a run already ended
+        // (acknowledged, its ending kept, the facts written).
+        const told = await closeRun({ dataDir, session, worktree, start, desk: pinnedDesk(env), afterStop: true, prUrl });
+        if (told !== null && heardStop) lines.push(endedThere("The run was stopped on the desk after the session's last hook", 'this step', told.status));
+        else if (told !== null) lines.push(toldThere(told.status));
+      } else {
+        // F4: with the pull request's address, when gh found one.
+        const closed = await closeRun({ dataDir, session, worktree, start, reply: plan.reply, desk: pinnedDesk(env), prUrl });
+        if (closed !== null) lines.push(endedThere("The session's run was still open on the desk", 'this step', closed.status));
+      }
+    } catch (error) {
+      lines.push(`This step could not end the session's run on the desk: ${errorText(error)}`);
+    }
+  }
+  return { code: plan.code, lines: [...lines, plan.line] };
+}
+
+// F1 of the fix pass after Gate 8. The run's branches, as the job's last step
+// reads them out of its checkout (the job checks out one branch; any other
+// local branch is one the session made). `head` is where HEAD's commits go
+// (`branchFor`), `also` each other branch of the run: a branch of the
+// session's own with commits origin lacks, or on origin with commits its
+// default lacks, pushed from itself under its own name; and the commits a
+// default branch holds (main, master, origin's default, the job's ref) that
+// nothing else carries, under the made name, never to that branch. Counts
+// leave out what the session's own branches carry, so a detached HEAD at a
+// branch's tip pushes that branch once.
+//
+// F8d, the second fix pass. With `since` (the run's start, `runStartedAt`), a
+// branch is the run's only when what it would push or stands for holds a
+// commit origin's default lacks committed at or after the start
+// (`sinceTheStart`): a branch the session only checked out to read, or a
+// contributor's that `gh pr checkout` fetched, holds none. HEAD's entry then
+// reads as nothing to push and nothing on origin (`runs: false`), and `also`
+// keeps only the run's. With no start known (`since` null), HEAD's entry is
+// as before and `also` is empty: HEAD's commits are never lost, and nothing
+// else is pushed. Branch names are read in full (`lstrip=2`, never `short`,
+// which says `heads/v1` for a branch that is also a tag).
+async function runBranches(local, { defaults, item, start, since = null }) {
+  const named = (current) => branchFor({ current, defaults, item, start });
+  const made = named(null);
+  const head = named(headBranchOf(await local(['symbolic-ref', '-q', 'HEAD'])));
+  const listed = await local(['for-each-ref', '--format=%(refname:lstrip=2)', 'refs/heads']);
+  const names = (listed ?? '').split('\n').map((name) => name.trim()).filter((name) => name !== '');
+  const own = names.filter((name) => named(name) === name);
+  const ownRefs = own.map((name) => `refs/heads/${name}`);
+  const count = async (ref, not = []) => {
+    const text = await local(['rev-list', '--count', ref, '--not', '--remotes=origin', ...not]);
+    return text !== null && /^\d+$/.test(text) ? Number(text) : 0;
+  };
+  const onOrigin = async (name) => (await local(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${name}`])) !== null;
+  // Origin's default branches as this checkout knows them.
+  const bases = await basesOf(local, defaults);
+  const theRuns = (ref, not = []) => (since === null ? Promise.resolve(true) : sinceTheStart(local, ref, [...(bases.length > 0 ? bases : ['--remotes=origin']), ...not], since));
+  // The made name's commits: HEAD's when it is detached or on a default
+  // branch, else a default branch's own; the first that has any.
+  let madeFrom = null;
+  for (const from of [...(head === made ? ['HEAD'] : []), ...names.filter((name) => !own.includes(name)).map((name) => `refs/heads/${name}`)]) {
+    const ahead = await count(from, ownRefs);
+    if (ahead > 0) {
+      madeFrom = { branch: made, from, ahead, onOrigin: await onOrigin(made), runs: await theRuns(from, ownRefs) };
+      break;
+    }
+  }
+  // Third pass (G3): what HEAD held that origin lacks, kept as `old` when the
+  // rule did not count it, so the line can say it was not pushed.
+  const nothing = (branch, old = 0) => ({ branch, from: 'HEAD', ahead: 0, onOrigin: false, runs: false, old });
+  let headEntry =
+    head === made
+      ? (madeFrom ?? { branch: made, from: 'HEAD', ahead: 0, onOrigin: await onOrigin(made), runs: await theRuns('HEAD', ownRefs) })
+      : { branch: head, from: 'HEAD', ahead: await count('HEAD'), onOrigin: await onOrigin(head), runs: await theRuns('HEAD') };
+  if (!headEntry.runs) headEntry = nothing(headEntry.branch, headEntry.ahead);
+  if (since === null) {
+    // No start known: HEAD's as before, asked about as before, and nothing else.
+    return { head: { ...(head === made ? (madeFrom ?? headEntry) : headEntry), runs: true }, also: [] };
+  }
+  const also = [];
+  for (const name of own.filter((one) => one !== head)) {
+    if (!(await theRuns(`refs/heads/${name}`))) continue;
+    const ahead = await count(`refs/heads/${name}`);
+    const there = await onOrigin(name);
+    const runs = there && bases.length > 0 && Number(await local(['rev-list', '--count', `refs/remotes/origin/${name}`, '--not', ...bases])) > 0;
+    if (ahead > 0 || runs) also.push({ branch: name, from: `refs/heads/${name}`, ahead, onOrigin: there, runs: true });
+  }
+  if (head !== made && madeFrom !== null && madeFrom.runs) also.push(madeFrom);
+  return { head: headEntry, also };
+}
+
+// The branch `git symbolic-ref -q HEAD` names (`refs/heads/<name>`), in full,
+// or null when HEAD is detached.
+function headBranchOf(ref) {
+  return typeof ref === 'string' && ref.startsWith('refs/heads/') && ref.length > 'refs/heads/'.length ? ref.slice('refs/heads/'.length) : null;
+}
+
+// Origin's default branches as a checkout knows them: each of `defaults`,
+// main and master that origin has, as `refs/remotes/origin/<name>`.
+async function basesOf(local, defaults) {
+  const bases = [];
+  for (const name of [...new Set([...defaults.filter((one) => typeof one === 'string' && one !== ''), 'main', 'master'])]) {
+    if ((await local(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${name}`])) !== null) bases.push(`refs/remotes/origin/${name}`);
+  }
+  return bases;
+}
+
+// ---------------------------------------------------------------------------
+// F8d, the second fix pass after Gate 8. Which branches and which pull
+// requests are the run's, for the job's last step, carry and the laptop
+// worker alike.
+//
+// The run's start, in milliseconds, and where it was read:
+//   'state'     the session's own state file (`sessions/<session>.json`,
+//               `startedAt`, which the hook stamps at the session's first
+//               SessionStart and keeps across a resume). The end record holds
+//               no start (only when its Stop came), so it is not read.
+//   'checkout'  else the oldest entry of HEAD's reflog in the checkout: the
+//               job's clone (actions/checkout's checkout) or the laptop's
+//               worktree (the worker's `worktree add`), made before the
+//               session began, so nothing the session made is older.
+// Null, with `from` null, when neither exists (no state, no reflog).
+export const START_UNKNOWN = "The run's start time could not be read, so only HEAD's branch is pushed and only an open pull request counts.";
+export const CARRY_START_UNKNOWN = "The run's start time could not be read, so GitHub is not asked for a pull request and the session is resumed.";
+async function runStartedAt(local, { dataDir = null, session = null } = {}) {
+  if (typeof dataDir === 'string' && typeof session === 'string' && SESSION_ID.test(session)) {
+    const state = readJson(join(dataDir, 'sessions', `${session}.json`));
+    if (state !== null && state.sessionId === session && Number.isFinite(state.startedAt) && state.startedAt > 0) return { at: state.startedAt, from: 'state' };
+  }
+  const listed = await local(['reflog', 'show', '--date=unix', '--format=%gd', 'HEAD']);
+  const oldest = (listed ?? '').split('\n').map((line) => line.trim()).filter((line) => line !== '').at(-1) ?? '';
+  const found = /^HEAD@\{(\d+)\}$/.exec(oldest);
+  return found !== null && Number(found[1]) > 0 ? { at: Number(found[1]) * 1000, from: 'checkout' } : { at: null, from: null };
+}
+
+// Whole seconds, as git and GitHub stamp their times.
+const inSeconds = (ms) => Math.floor(ms / 1000);
+
+// Whether `ref` holds a commit that none of `not` holds whose committer date
+// is at or after `since`. Read off every such commit's date, never with
+// `--since`, which stops walking at the first older commit.
+async function sinceTheStart(local, ref, not, since) {
+  const dates = await local(['log', '--format=%ct', ref, '--not', ...not]);
+  return (dates ?? '').split('\n').some((line) => /^\d+$/.test(line.trim()) && Number(line.trim()) >= inSeconds(since));
+}
+
+// Whether GitHub has a pull request that counts for any of `branches`, asked
+// of gh one branch at a time (`gh pr list --head <branch> --state all`, with
+// each one's state, when it was made, its head commit and whether it is from
+// another repository), with the job's repository named when the job says it
+// (GITHUB_REPOSITORY). A pull request counts when all of these hold:
+//   - it is OPEN, or was made at or after `since` (F8d: a session that opened
+//     its own and merged it); with `since` null, only OPEN;
+//   - it is from this repository (`isCrossRepository` false), not a fork's
+//     pull request that only shares the branch's name (third pass, G2);
+//   - its head (`headRefOid`) is the branch's tip as `tipOf(branch)` reads it,
+//     so it holds the run's work (third pass, G1): not a branch whose push
+//     was refused, nor one with commits the session did not push.
+// A pull request whose answer lacks either field (an older gh) does not
+// count, and `unsaid` is true so the caller can say so. Answers true with the
+// first that counts and its address (F4), false when every branch was
+// answered with none that counts, and null when none counted and gh could
+// not answer for one. Shared by the job's last step, carry (F2) and the
+// laptop worker (F4), each with its own `tipOf`.
+export async function pullRequestFor(worktree, branches, env = process.env, { since = null, tipOf = null } = {}) {
+  const repository = String(env.GITHUB_REPOSITORY ?? '').trim();
+  const ghEnv = { ...env, GH_PROMPT_DISABLED: '1', ...(repository !== '' && !env.GH_REPO ? { GH_REPO: repository } : {}) };
+  const inTime = (one) => {
+    if (one.state === 'OPEN') return true;
+    const made = typeof one.createdAt === 'string' ? Date.parse(one.createdAt) : Number.NaN;
+    return Number.isFinite(since) && Number.isFinite(made) && inSeconds(made) >= inSeconds(since);
+  };
+  let unknown = false;
+  let unsaid = false;
+  for (const branch of branches) {
+    const asked = await ran('gh', ['pr', 'list', '--head', branch, '--state', 'all', '--json', 'number,url,state,createdAt,headRefOid,isCrossRepository', '--limit', '30'], {
+      cwd: worktree,
+      env: ghEnv,
+      timeout: 30_000,
+    });
+    let found = null;
+    if (asked.ok) {
+      try {
+        const list = JSON.parse(asked.out);
+        if (Array.isArray(list)) found = list.filter((one) => one !== null && typeof one === 'object');
+      } catch {}
+    }
+    if (found === null) {
+      unknown = true;
+      continue;
+    }
+    const tip = typeof tipOf === 'function' ? await Promise.resolve(tipOf(branch)).catch(() => null) : null;
+    const holdsTheWork = (one) => {
+      if (typeof one.headRefOid !== 'string' || typeof one.isCrossRepository !== 'boolean') {
+        unsaid = true;
+        return false;
+      }
+      return one.isCrossRepository === false && typeof tip === 'string' && tip !== '' && one.headRefOid === tip;
+    };
+    const counts = (one) => inTime(one) && holdsTheWork(one);
+    const counted = found.find((one) => one.state === 'OPEN' && counts(one)) ?? found.find(counts);
+    if (counted !== undefined) return { pullRequest: true, url: typeof counted.url === 'string' ? counted.url : null, unsaid };
+  }
+  return { pullRequest: unknown ? null : false, url: null, unsaid };
+}
+export const FIELDS_MISSING = "GitHub's answer did not say whose branch a pull request is from or which commit it holds, so it was not counted.";
+
+// The session's own branch, as carry (F2) and the laptop worker (F4) ask
+// GitHub about it: the branch HEAD is on, or null when HEAD is detached or on
+// a default branch (main, master, origin's default, the job's ref), which no
+// pull request of the session's is from. Only HEAD: on the laptop the
+// worktree shares every branch of the person's repository.
+async function sessionBranchOf(worktree, env) {
+  const current = await git(worktree, ['symbolic-ref', '-q', 'HEAD'], 5_000);
+  const name = current.ok ? headBranchOf(current.out) : null;
+  return name !== null && branchFor({ current: name, defaults: await defaultsOf(worktree, env) }) === name ? name : null;
+}
+
+async function defaultsOf(worktree, env) {
+  const originHead = await git(worktree, ['symbolic-ref', '--short', '-q', 'refs/remotes/origin/HEAD'], 5_000);
+  return [originHead.ok && originHead.out !== '' ? originHead.out.replace(/^origin\//, '') : null, String(env.GITHUB_REF_NAME ?? '').trim() || null];
+}
+
+// F8d. The session's pull request, as carry and the laptop worker look for it:
+// on the session's own branch (`sessionBranchOf`) only when that branch is the
+// run's (a commit since the start that origin's default lacks), and only one
+// that counts (`pullRequestFor`). `start` is what `runStartedAt` read. With no
+// start known, carry does not ask (`ask: 'open'` is the worker's: only an open
+// pull request on the branch counts), and the answer says `start.at` null.
+export async function sessionPullRequest(worktree, env, { dataDir = null, session = null, unknownStart = 'open' } = {}) {
+  const local = async (args) => {
+    const said = await git(worktree, args, 30_000);
+    return said.ok ? said.out : null;
+  };
+  const start = await runStartedAt(local, { dataDir, session });
+  const branch = await sessionBranchOf(worktree, env);
+  if (start.at === null && unknownStart === 'skip') return { start, branch, pullRequest: null, url: null };
+  if (branch === null) return { start, branch, pullRequest: false, url: null };
+  if (start.at !== null) {
+    const bases = await basesOf(local, await defaultsOf(worktree, env));
+    if (!(await sinceTheStart(local, `refs/heads/${branch}`, bases.length > 0 ? bases : ['--remotes=origin'], start.at))) return { start, branch, pullRequest: false, url: null };
+  }
+  // Third pass (G1): the local tip as it stands, so commits the session did
+  // not push mean its pull request does not hold its work.
+  const tipOf = (one) => local(['rev-parse', '--verify', '--quiet', `refs/heads/${one}^{commit}`]);
+  return { start, branch, ...(await pullRequestFor(worktree, [branch], env, { since: start.at, tipOf })) };
+}
+
+// The address of the session's pull request, or null: none that counts, no
+// branch of the run's, or gh missing or unable to answer.
+async function sessionPullRequestUrl(worktree, env, { dataDir = null, session = null } = {}) {
+  return typeof worktree === 'string' ? (await sessionPullRequest(worktree, env, { dataDir, session })).url : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -434,27 +1048,35 @@ async function work(jobFile, nonce) {
     try {
       process.kill(-began.pid, 'SIGTERM');
     } catch {}
-    const held = typeof began.worktree === 'string' && typeof began.session === 'string' ? heldPhase(ledgersIn(began.worktree)) : null;
-    if (held === null) {
-      await endDiedSession(id, began);
+    const known = typeof began.worktree === 'string' && typeof began.session === 'string';
+    const held = known ? heldPhase(ledgersIn(began.worktree)) : null;
+    // ALYDAS-752, S2. With nothing held, the end record the session's hook
+    // left says whether it is carried on: by a `carry`, started as at a hold,
+    // with the same outcome file and the same one revival.
+    const why = known && held === null ? carryOnReason(endRecordOf(job.dataDir, began.session), { held: false }) : null;
+    if (held === null && why !== 'resume') {
+      // A carry that died before it could say it gave up: said here.
+      await endDiedSession(id, began, why === 'gave-up' ? GAVE_UP : null);
+      if (known && SESSION_ID.test(began.session)) rmSync(lastFileOf(job.dataDir, began.session), { force: true });
       file(id, { ...began, done: true });
       logLine(files, `the session for ${id} ended`);
       return;
     }
+    const wait = held === null ? 'carry-on' : `wait at the hold on phase ${held.n}`;
     if (began.carried) {
       const said = readJson(outcomeFile(id));
       if (said !== null && said.pid === began.pid) {
         file(id, { ...began, done: true });
-        logLine(files, `the session for ${id} ended, and the wait at the hold on phase ${held.n} ended (${String(said.ended)})`);
+        logLine(files, `the session for ${id} ended, and the ${wait} ended (${String(said.ended)})`);
         return;
       }
       if (revived.has(id)) {
         file(id, { ...began, done: true });
-        logLine(files, `the wait at the hold on phase ${held.n} for ${id} died again, so it is not started again`);
+        logLine(files, `the ${wait} for ${id} died again, so it is not started again`);
         return;
       }
       revived.add(id);
-      logLine(files, `the wait at the hold on phase ${held.n} for ${id} ended with no outcome filed, so it is started again`);
+      logLine(files, `the ${wait} for ${id} ended with no outcome filed, so it is started again`);
     }
     rmSync(outcomeFile(id), { force: true });
     const out = openSync(join(files.logs, `${id}.log`), 'a', 0o600);
@@ -474,43 +1096,34 @@ async function work(jobFile, nonce) {
       child.once('error', () => resolve(false));
     });
     if (!spawned) {
-      logLine(files, `could not wait at the hold on phase ${held.n} for ${id}`);
+      logLine(files, held === null ? `could not carry on the session for ${id}` : `could not wait at the hold on phase ${held.n} for ${id}`);
       return;
     }
     child.unref();
-    file(id, { ...began, pid: child.pid, started: await startedOf(child.pid), carried: heldKey(held) });
-    logLine(files, `waiting at the hold on phase ${held.n} for ${id}, to resume session ${began.session}`);
+    file(id, { ...began, pid: child.pid, started: await startedOf(child.pid), carried: held === null ? 'carry-on' : heldKey(held) });
+    logLine(
+      files,
+      held === null
+        ? `the session for ${id} ended with a command of its own still running, so session ${began.session} is carried on`
+        : `waiting at the hold on phase ${held.n} for ${id}, to resume session ${began.session}`,
+    );
   }
 
   // ALYDAS-523 (design D3). The ended beat a session that exited with no
   // SessionEnd never sent. Each step in its own try: whatever fails, the
   // start is still done.
-  async function endDiedSession(id, began) {
+  //
+  // ALYDAS-752, S2. The beat is `closeRun`'s, which `carry` sends too;
+  // `reply` is the give-up line when that is why the run is closed here.
+  async function endDiedSession(id, began, reply = null) {
     if (typeof began.session !== 'string' || !SESSION_ID.test(began.session)) return;
-    const sessions = join(job.dataDir, 'sessions');
-    const stateFile = join(sessions, `${began.session}.json`);
     try {
-      if (existsSync(join(sessions, `${began.session}.end.json`))) return;
-      const state = readJson(stateFile);
-      if (state === null || state.sessionId !== began.session) return;
-      const told = Number(readJson(join(job.dataDir, 'told.json'))?.sends) >= SENDS_VERSION;
-      const facts =
-        told && typeof began.worktree === 'string'
-          ? await gitFacts(began.worktree, (dir, args) => git(dir, args, 3_000).then((said) => (said.ok ? said.out : null)), {
-              startHead: typeof state.startHead === 'string' ? state.startHead : null,
-              // Gate 8 (G8W2): as the hook reads it.
-              startOrigin: typeof state.startOrigin === 'string' ? state.startOrigin : null,
-              since: Number.isFinite(state.startedAt) ? state.startedAt : null,
-            })
-          : null;
-      const body = diedBeat(state, facts, id);
-      if (body === null) return;
-      const entry = pickCredential(job.dataDir, job.repo, { desk: job.desk });
-      if (!isLive(entry) || !sendsHeartbeat(entry)) return;
-      const reply = await postJson(`${entry.desk}${HEARTBEAT_PATH}`, body, { token: entry.token }).catch(() => null);
-      logLine(files, `the session for ${id} exited with no SessionEnd, so the runner sent its ended beat (${reply === null ? 'it did not reach the desk' : reply.status})`);
-      rmSync(stateFile, { force: true });
-      rmSync(join(sessions, `${began.session}.watch.json`), { force: true });
+      // F4 of the fix pass after Gate 8: with the address of the session's
+      // pull request, when gh on this laptop knows one.
+      const prUrl = () => sessionPullRequestUrl(began.worktree, process.env, { dataDir: job.dataDir, session: began.session });
+      const closed = await closeRun({ dataDir: job.dataDir, session: began.session, worktree: began.worktree, start: id, reply, repo: job.repo, desk: job.desk, prUrl });
+      if (closed === null) return;
+      logLine(files, `the session for ${id} exited with no SessionEnd, so the runner sent its ended beat (${closed.status === null ? 'it did not reach the desk' : closed.status})`);
     } catch (error) {
       logLine(files, `could not end the session for ${id} on the desk: ${errorText(error)}`);
     }
@@ -741,7 +1354,12 @@ async function main(argv) {
       if (until !== null && Number.isNaN(until.getTime())) throw new Error('--until names no instant.');
       const filed = argv.indexOf('--outcome');
       const outcome = filed === -1 || !argv[filed + 1] ? null : argv[filed + 1];
-      const { code, lines } = await carry({ worktree: argv[1], session: argv[2], until, outcome });
+      const { code, lines } = await carry({ worktree: argv[1], session: argv[2], until, outcome, leaveOpen: argv.includes('--leave-open') });
+      for (const line of lines) process.stdout.write(`${line}\n`);
+      return code;
+    }
+    if (argv[0] === 'wrap-up' && argv[1]) {
+      const { code, lines } = await wrapUp({ worktree: argv[1], session: argv[2] ?? '' });
       for (const line of lines) process.stdout.write(`${line}\n`);
       return code;
     }
