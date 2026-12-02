@@ -727,6 +727,9 @@ async function hook(env) {
     ALYDASH_SEND_PROMPT: env.ALYDASH_SEND_PROMPT,
     // ALYDAS-127, S5: the desk's start, which the laptop runner sets.
     ALYDASH_RUN_START: env.ALYDASH_RUN_START,
+    // ALYDAS-780, Gate 8 (fix 10): and its budget, where the runner says to state it.
+    ALYDASH_RUN_BUDGET: env.ALYDASH_RUN_BUDGET,
+    ALYDASH_RUN_STATES_BUDGET: env.ALYDASH_RUN_STATES_BUDGET,
   });
   let state = decided.state;
   if (state === null) {

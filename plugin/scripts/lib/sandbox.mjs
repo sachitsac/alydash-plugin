@@ -1,0 +1,370 @@
+// ALYDAS-780, S8 (design D1, D3, D5, D7). The rules of `runner.mjs sandbox`:
+// what a sandbox machine runs. One machine is made for one start. Its unit
+// runs the command at every boot, after `pickup.mjs` traded the machine's
+// proof for the run's token (infra/sandbox/README.md). The command runs that
+// one start and then shuts the machine down:
+//
+//   first boot    clone the repository with a credential helper that asks the
+//                 desk for an hour of GitHub access each time git asks, make
+//                 the run's worktree, run the repository's own
+//                 `scripts/sandbox-setup.sh`, launch one Claude Code session.
+//   a hold        once the session has ended at a pipeline hold, wait
+//                 SELF_STOP_MS for the answer. Answered: the same session
+//                 carries on. Not answered: say so to the desk and shut down.
+//   a later boot  nothing is cloned, set up or claimed: the state on disk
+//                 says which session to carry on, and the desk is asked
+//                 whether its hold was answered.
+//   the end       push, find the pull request, close the run, tell the desk
+//                 the run is done, shut down. The desk deletes the machine.
+//
+// This file is what it decides, state in and action out, so
+// tests/plugin/sandbox.test.ts can hold it as tables. runner.mjs is the
+// processes, the network, the clock and the files.
+
+import { isAbsolute } from 'node:path';
+import { REPLY_LINE_MAX, STATES_BUDGET } from './session.mjs';
+import { claudeEnv, startOf } from './runner.mjs';
+import { WRAP_UP_FOLLOWS } from './carry-on.mjs';
+import { withoutSecrets } from './wrap-up.mjs';
+
+// Design D1: a machine whose run waits on an answer stops itself this long
+// into the wait. The desk states the same figure (runner-sandboxed's
+// stated-times.ts SELF_STOP_MS); the plugin cannot import the desk, so the
+// suite holds the two to each other.
+export const SELF_STOP_MS = 5 * 60 * 1000;
+// A suite shortens the wait with this, as the laptop worker's is shortened.
+export const SELF_STOP_KNOB = 'ALYDASH_SANDBOX_SELF_STOP_MS';
+// What the command runs to shut the machine down, in place of its own: a
+// suite's stand-in. An absolute path.
+export const SHUTDOWN_KNOB = 'ALYDASH_SANDBOX_SHUTDOWN';
+
+// How often the desk is told the run is done before the machine shuts down
+// regardless: the desk's pass deletes a machine whose run ended.
+export const DONE_TRIES = 3;
+export const DONE_RETRY_MS = 5_000;
+// How long one such call may take. The desk's done deletes the machine
+// through AWS before it answers, inside the ten seconds its function is
+// given; the plugin's three seconds for a hook's call was never enough.
+export const DONE_TIMEOUT_MS = 12_000;
+
+// How often the desk is asked for the hour of GitHub access when it is busy
+// (a 5xx, a 429) or cannot be reached, and the wait before each new ask.
+// A refusal (any other 4xx) is asked once. git and gh wait on the answer,
+// so the whole of it stays well inside a session's Bash limit.
+export const GIT_TOKEN_TRIES = 3;
+export const GIT_TOKEN_RETRY_MS = 10_000;
+// A suite shortens the wait with this.
+export const GIT_TOKEN_RETRY_KNOB = 'ALYDASH_SANDBOX_GIT_TOKEN_RETRY_MS';
+
+// The repository's own setup is stopped this long in, and the start fails:
+// inside the hour the desk gives a machine to show a run (runner-sandboxed's
+// reconcile rule, a machine no run carries).
+export const SETUP_LIMIT_MS = 45 * 60 * 1000;
+export const SETUP_LIMIT_KNOB = 'ALYDASH_SANDBOX_SETUP_LIMIT_MS';
+
+// How many starts of the command in a boot the machine's unit allows before
+// it gives up (infra/sandbox/first-boot.sh, StartLimitBurst; its test holds
+// the two together). The unit then runs `sandbox --gave-up` once.
+export const CRASH_LIMIT = 4;
+export const gaveUpReason = () => `The machine's runner crashed ${CRASH_LIMIT} times in a row, so the run was ended and the machine shut down.`;
+
+// Who a machine's commits are by, in the clone's own configuration. The
+// GitHub Actions job sets none (run.yml), so there was no rule to share. It
+// is not a person and not an address anybody holds (`.invalid` is reserved).
+// The GitHub App's own bot identity would be the better one: the desk's
+// git-token answer does not carry it, and would need one more field,
+// `committer: { name, email }`.
+export const GIT_IDENTITY = Object.freeze({ name: 'Alydash Sandboxed runner', email: 'sandboxed-runner@noreply.alydash.invalid' });
+
+// What pickup.mjs hands the command (infra/sandbox/pickup.mjs): the desk's
+// whole answer as JSON, or the sentence that says why there is none.
+export const PICKED_UP = 'ALYDASH_SANDBOX_PICKED_UP';
+export const PICKUP_FAILED = 'ALYDASH_SANDBOX_PICKUP_FAILED';
+// The repository, as `owner/name`, from the instance's tag.
+export const REPOSITORY = 'ALYDASH_SANDBOX_REPOSITORY';
+
+export const GIT_TOKEN_PATH = '/api/runner/sandboxed/git-token';
+export const PAUSING_PATH = '/api/runner/sandboxed/pausing';
+export const DONE_PATH = '/api/runner/sandboxed/done';
+
+// What a run's token holds, as the desk mints it (runner-sandboxed's
+// pickup.ts RUN_TOKEN_SCOPES) and as run.yml files it for an Actions job.
+export const RUN_TOKEN_SCOPES = Object.freeze(['heartbeat:AgentSession', 'raise:Ask', 'read:WorkItem']);
+
+const REPOSITORY_NAME = /^[A-Za-z0-9_-]+\/[A-Za-z0-9._-]+$/;
+const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const text = (value) => (typeof value === 'string' ? value.trim() : '');
+
+export const NOT_TOLD = 'This machine was not told its desk, its start or its repository.';
+export const NO_ANSWER = 'This machine was handed no answer from the desk and no reason why.';
+export const NOT_AN_ANSWER = "The desk's answer to the pickup could not be read, so there is nothing to run.";
+export const ANOTHER_START = "The desk's answer to the pickup is for another start than this machine's.";
+
+// The pickup as the command reads it out of its environment: the desk, the
+// repository, the run's token and the start to run, or the one sentence that
+// says why there is none. No sentence here holds a value of the answer.
+export function pickupOf(env) {
+  const failed = text(env?.[PICKUP_FAILED]);
+  const desk = text(env?.ALYDASH_URL).replace(/\/+$/, '');
+  const startId = text(env?.ALYDASH_RUN_START);
+  const repository = text(env?.[REPOSITORY]);
+  if (desk === '' || startId === '' || !REPOSITORY_NAME.test(repository)) return { ok: false, why: failed === '' ? NOT_TOLD : oneLine(failed) };
+  if (failed !== '') return { ok: false, why: oneLine(failed) };
+  const raw = text(env?.[PICKED_UP]);
+  if (raw === '') return { ok: false, why: NO_ANSWER };
+  let answer = null;
+  try {
+    answer = JSON.parse(raw);
+  } catch {}
+  const start = isObject(answer) ? startOf(answer) : null;
+  if (!isObject(answer) || typeof answer.token !== 'string' || answer.token === '' || typeof answer.expiresAt !== 'string' || !isObject(answer.app) || start === null) {
+    return { ok: false, why: NOT_AN_ANSWER };
+  }
+  if (typeof answer.app.id !== 'string' || typeof answer.app.name !== 'string') return { ok: false, why: NOT_AN_ANSWER };
+  if (start.id !== startId) return { ok: false, why: ANOTHER_START };
+  return {
+    ok: true,
+    desk,
+    repository,
+    token: answer.token,
+    expiresAt: answer.expiresAt,
+    app: { id: answer.app.id, name: answer.app.name },
+    start,
+    skill: typeof answer.start.skill === 'string' ? answer.start.skill : '',
+  };
+}
+
+const oneLine = (value) => String(value).replace(/\s+/g, ' ').trim().slice(0, 300);
+
+// The steps of a first boot, in order. A machine stopped part way goes on
+// from the step it filed.
+export const STEPS = Object.freeze(['new', 'cloned', 'ready', 'launching', 'launched']);
+
+// The state file as read: `none` when there is no file (`text` null),
+// `corrupt` when it is not this command's, else the state.
+export function stateOf(fileText) {
+  if (fileText === null || fileText === undefined) return { kind: 'none' };
+  let state = null;
+  try {
+    state = JSON.parse(fileText);
+  } catch {}
+  const whole =
+    isObject(state) &&
+    state.v === 1 &&
+    typeof state.start === 'string' &&
+    typeof state.repository === 'string' &&
+    typeof state.clone === 'string' &&
+    typeof state.worktree === 'string' &&
+    typeof state.session === 'string' &&
+    STEPS.includes(state.step);
+  return whole ? { kind: 'ok', state } : { kind: 'corrupt' };
+}
+
+// The reason a start is failed with on a machine that was given no Claude
+// sign-in: the stack's secret is empty, or could not be read or carried.
+export const NO_SIGN_IN = "This machine could not read its Claude sign-in (is its value in the stack's secret?), so no session could be started and the run was ended.";
+// Whether the unit's environment holds every name a session signs in with.
+export const signedIn = (env) => SANDBOX_SESSION_ENV.every((name) => String(env?.[name] ?? '').trim() !== '');
+
+export const STATE_UNREADABLE = "This machine's state file could not be read, so its run cannot be carried on.";
+export const STATE_OF_ANOTHER = "This machine's state file is for another start, so its run cannot be carried on.";
+
+// What the command does at a boot. `pickup` is `pickupOf`'s, `state` is
+// `stateOf`'s, and `hold` is what the desk said of the hold the run waits
+// at, asked only for a state whose session was launched: 'answered',
+// 'waiting' (not answered, or the desk could not say), 'stopped' (its
+// question expired, which is a stop) or 'none' (no phase waits).
+//
+//   refuse      the pickup failed: say its sentence once and shut down. The
+//               desk's pass deletes the machine. Nothing is tried again.
+//   first-boot  no state: clone, set up, launch.
+//   fail        the state cannot be trusted: close the start with the
+//               reason, tell the desk done, shut down.
+//   set-up      stopped while it was being set up: go on from that step.
+//   resume      the hold was answered: the same session carries on.
+//   wait        not answered: wait SELF_STOP_MS again, then pause again.
+//   finish      stopped or over: wrap up, tell the desk done, shut down.
+//   carry       launched and nothing held: the carry rules decide.
+//   gave-up     `gaveUp`: the unit gave up on the command, at this boot or
+//               one before it (the mark is on disk). No session is launched
+//               or resumed: the run is ended with the reason, what there is
+//               is pushed, the desk is told done, and the machine shuts down.
+export function bootDecision({ pickup, state, hold, gaveUp = false }) {
+  if (!pickup?.ok) return { act: 'refuse', says: pickup?.why ?? NO_ANSWER };
+  if (gaveUp === true) return { act: 'gave-up', says: gaveUpReason() };
+  if (state.kind === 'none') return { act: 'first-boot', says: '' };
+  if (state.kind !== 'ok') return { act: 'fail', says: STATE_UNREADABLE };
+  if (state.state.start !== pickup.start.id || state.state.repository !== pickup.repository) return { act: 'fail', says: STATE_OF_ANOTHER };
+  if (state.state.ended === 'done' || state.state.ended === 'failed') return { act: 'finish', says: '' };
+  // Filed as being launched and no further: launched or not, it is not
+  // launched a second time (the laptop worker's rule, lostAtLaunch).
+  if (STEPS.indexOf(state.state.step) < STEPS.indexOf('launching')) return { act: 'set-up', says: '' };
+  if (hold === 'answered') return { act: 'resume', says: '' };
+  if (hold === 'waiting') return { act: 'wait', says: '' };
+  if (hold === 'stopped') return { act: 'finish', says: '' };
+  return { act: 'carry', says: '' };
+}
+
+// How long into a hold the machine stops itself: SELF_STOP_MS, or the knob
+// when it is a positive number.
+export function selfStopMs(env) {
+  const knob = Number(text(env?.[SELF_STOP_KNOB]) === '' ? Number.NaN : env[SELF_STOP_KNOB]);
+  return Number.isFinite(knob) && knob > 0 ? knob : SELF_STOP_MS;
+}
+
+const positive = (env, knob, otherwise) => {
+  const given = Number(text(env?.[knob]) === '' ? Number.NaN : env[knob]);
+  return Number.isFinite(given) && given > 0 ? given : otherwise;
+};
+// The status line of the run a machine opens for its start before the
+// repository's setup runs (runner.mjs sandbox): the desk then sees a run
+// joined, and holds the item for it as it does for any live run.
+export const SETTING_UP = 'Claude Code · setting up the repository';
+export const setupLimitMs = (env) => positive(env, SETUP_LIMIT_KNOB, SETUP_LIMIT_MS);
+export const gitTokenRetryMs = (env) => positive(env, GIT_TOKEN_RETRY_KNOB, GIT_TOKEN_RETRY_MS);
+
+// What the credential helper says on its error output when the desk gave no
+// GitHub access, and what a failed clone's reason is read from: git prints
+// the helper's line and then its own "could not read Username", which says
+// nothing of why.
+export const HELPER_SAYS = 'alydash-sandbox: ';
+export function cloneFailed(err) {
+  const said = String(err ?? '').split('\n').map((line) => line.trim()).filter((line) => line !== '');
+  const helper = said.find((line) => line.startsWith(HELPER_SAYS));
+  const why = helper !== undefined ? helper.slice(HELPER_SAYS.length) : (said.find((line) => /^(fatal|error): /.test(line)) ?? said.at(-1) ?? 'git said nothing.');
+  return `The repository could not be cloned on the machine: ${why}`;
+}
+
+// The reason a start is failed with when the setup ran past its limit.
+export function setupTimedOut(ms) {
+  const minutes = ms / 60_000;
+  const long = minutes >= 1 ? `${Math.round(minutes)} minutes` : `${Math.round(ms / 1000)} seconds`;
+  return `The repository's scripts/sandbox-setup.sh did not finish on the machine in ${long}, so it was stopped.`;
+}
+
+// What follows the way a carry ended (runner.mjs carry's `ended`): `pause`
+// when the hold was still unanswered at the end of the wait, and `finish`
+// for every other end, which is a run that is over on this machine.
+export function afterCarry(ended) {
+  return ended === 'paused' ? 'pause' : 'finish';
+}
+
+// The names a sandbox session is given beyond the laptop's list: the one
+// Claude Code signs in with, which the unit's environment holds.
+export const SANDBOX_SESSION_ENV = Object.freeze(['CLAUDE_CODE_OAUTH_TOKEN']);
+// Never a session's, whatever a list names: the pickup's answer holds the
+// run's token, which a session reads from the credential store.
+const NEVER = [PICKED_UP, PICKUP_FAILED];
+
+// The environment of a sandbox session, and of the wait at its holds. The
+// laptop's own rule (lib/runner.mjs claudeEnv: the short list, the names
+// ALYDASH_RUNNER_ENV lists, the five of the start, the two Bash limits),
+// with four things of a machine's:
+//
+//   - ALYDASH_RUN_STATES_BUDGET=1 for a start with a budget, so the
+//     session's hook states that budget on its beats (lib/session.mjs
+//     statedBudgetOf): the machine's own run joined the start first, and the
+//     desk would give the session's run the app's default;
+//   - CLAUDE_CODE_OAUTH_TOKEN is named on the list handed on, so the
+//     session and every session resumed from it are given the sign-in;
+//   - ALYDASH_RUN_WRAP_UP=1, since the command pushes and then closes the
+//     run itself, as an Actions job's last step does;
+//   - `shims` first on PATH, the folder of the plugin's own `gh`, which asks
+//     the desk for the hour's GitHub token each time it is run.
+//
+// Anything else the unit's environment holds is not passed.
+export function sandboxEnv(base, { credentials, start, desk, shims }) {
+  const listed = String(base?.ALYDASH_RUNNER_ENV ?? '').split(',').map((name) => name.trim()).filter((name) => name !== '');
+  const names = [...new Set([...listed, ...SANDBOX_SESSION_ENV])];
+  const from = { ...base, ALYDASH_RUNNER_ENV: names.join(',') };
+  for (const name of NEVER) delete from[name];
+  const env = claudeEnv(from, { credentials, start, desk });
+  delete env[STATES_BUDGET];
+  if (env.ALYDASH_RUN_BUDGET !== '') env[STATES_BUDGET] = '1';
+  const path = String(base?.PATH ?? '').split(':').filter((dir) => dir !== '' && dir !== shims);
+  return { ...env, PATH: [shims, ...path].join(':'), [WRAP_UP_FOLLOWS]: '1' };
+}
+
+// The repository's address on GitHub. No token is ever part of it.
+export const cloneUrlOf = (repository) => `https://github.com/${repository}.git`;
+
+// The scheme and host an address is asked at, as git's credential
+// configuration is keyed: `https://github.com`.
+export function credentialScope(url) {
+  try {
+    const parsed = new URL(String(url));
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? `${parsed.protocol}//${parsed.host}` : null;
+  } catch {
+    return null;
+  }
+}
+
+// Whether the helper answers what git asked: only a `get`, and only for the
+// one scheme and host the clone is from (`scope`). git tells every helper of
+// a credential that worked (`store`) or did not (`erase`): neither is
+// answered, and nothing is kept.
+export function credentialWanted(operation, input, scope) {
+  if (operation !== 'get') return false;
+  const asked = Object.fromEntries(
+    String(input ?? '')
+      .split('\n')
+      .map((line) => line.replace(/\r$/, ''))
+      .filter((line) => line.includes('='))
+      .map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]),
+  );
+  return typeof asked.protocol === 'string' && typeof asked.host === 'string' && `${asked.protocol}://${asked.host}` === scope;
+}
+
+// The answer in git's credential format, or null for a token the format
+// cannot carry on one line.
+export function credentialLines(token) {
+  if (typeof token !== 'string' || token === '' || /[\u0000-\u001f\u007f]/.test(token)) return null;
+  return `username=x-access-token\npassword=${token}\n`;
+}
+
+// What shuts the machine down. On a machine it is the one command the unit's
+// user may run as root (infra/sandbox/first-boot.sh, its sudoers line). The
+// knob names a stand-in. Anywhere else there is nothing to run: a laptop is
+// never shut down by this.
+export function shutdownCommand(env, platform) {
+  const knob = text(env?.[SHUTDOWN_KNOB]);
+  if (knob !== '') return isAbsolute(knob) ? [knob] : null;
+  return platform === 'linux' ? ['sudo', '-n', '/usr/sbin/shutdown', '-h', 'now'] : null;
+}
+
+// The reason a start is failed with when the repository's own setup failed:
+// its exit and the last line it wrote, cut to what a run's reply carries.
+// A sentence that is safe to say and to send: the run's own token is taken
+// out, and so is anything shaped like a token, since a reason can end in a
+// line a repository's setup or git printed. GitHub's tokens, a Claude
+// sign-in, a desk token, and what follows `Bearer` or `Basic` in a header.
+const TOKEN_SHAPES = [/\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+/g, /\bsk-ant-[A-Za-z0-9_-]+/g, /\baly_[A-Za-z0-9_-]+/g];
+export function withoutTokens(text, token) {
+  let out = withoutSecrets(text, token);
+  for (const shape of TOKEN_SHAPES) out = out.replace(shape, '***');
+  return out.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 ***');
+}
+
+export function setupFailed(code, tail) {
+  const said = String(tail ?? '').split('\n').map((line) => line.trim()).filter((line) => line !== '');
+  const how = Number.isInteger(code) ? `exit ${code}` : 'it did not finish';
+  const head = `The repository's scripts/sandbox-setup.sh failed on the machine (${how})`;
+  const last = said.at(-1);
+  return (last === undefined ? `${head}.` : `${head}: ${last}`).slice(0, REPLY_LINE_MAX);
+}
+
+// The reason a start is failed with when Claude Code ended before its
+// session finished a turn: a sign-in it could not use, an account over its
+// usage, a crash at launch. Its exit, what a person can check, and the end of
+// what it printed, as much as a run's reply carries: the log itself goes with
+// the machine. `tail` is handed over with its tokens taken out already
+// (`withoutTokens`), so a cut never leaves half of one.
+export function sessionDied(code, tail) {
+  const how = Number.isInteger(code) ? `exit ${code}` : 'it was killed';
+  const head = `Claude Code ended on the machine before its session finished a turn (${how}). Check the Claude sign-in in the stack's secret, and the account's usage.`;
+  const said = String(tail ?? '').replace(/\s+/g, ' ').trim();
+  if (said === '') return `${head} It printed nothing.`;
+  const lead = `${head} It last printed: `;
+  const room = REPLY_LINE_MAX - lead.length;
+  return `${lead}${said.length > room ? `...${said.slice(-(room - 3))}` : said}`;
+}

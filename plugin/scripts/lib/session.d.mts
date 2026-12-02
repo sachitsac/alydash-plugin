@@ -76,6 +76,9 @@ export type HeartbeatBody = {
   costExact?: false;
   // ALYDAS-127, S5. The desk's start, from ALYDASH_RUN_START.
   start?: string;
+  // ALYDAS-780, Gate 8 (fix 10). The start's budget, stated by a Sandboxed
+  // machine's session and by no other (`statedBudgetOf`).
+  budgetUsd?: number;
   // ALYDAS-515, S1. On the Stop and the ended beat only.
   reply?: string;
   commit?: string;
@@ -211,6 +214,8 @@ export function branchItems(branch: string | null | undefined): string[];
 export function itemRefusedNotice(item: string): string;
 export function runName(sessionId: string, startMs: number): string;
 export function statusLine(branch: string | null, idle: boolean): string;
+export const STATES_BUDGET: 'ALYDASH_RUN_STATES_BUDGET';
+export function statedBudgetOf(env: Readonly<Record<string, string | undefined>> | null | undefined): number | null;
 export function runStartOf(env: Readonly<Record<string, string | undefined>> | null | undefined): string | null;
 export function decide(
   event: HookEvent,

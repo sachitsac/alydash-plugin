@@ -224,8 +224,13 @@ export function postJson(url, body, { token, timeoutMs = DESK_TIMEOUT_MS } = {})
 // ALYDAS-379, S1. A GET with no body and no token, for the desk's
 // authorization server metadata (RFC 8414), which connect reads before it asks
 // for scopes. It answers as the POSTs do.
-export function getJson(url, { timeoutMs = DESK_TIMEOUT_MS } = {}) {
-  return send(url, 'GET', { accept: 'application/json' }, undefined, timeoutMs);
+//
+// ALYDAS-780, S8. With `token`, the session token as a bearer, as postJson
+// sends it: a sandbox machine reads back the Ask its run waits on.
+export function getJson(url, { timeoutMs = DESK_TIMEOUT_MS, token } = {}) {
+  const headers = { accept: 'application/json' };
+  if (token) headers.authorization = `Bearer ${token}`;
+  return send(url, 'GET', headers, undefined, timeoutMs);
 }
 
 // ALYDAS-450. Whether the desk still takes `token`: one GET to its MCP

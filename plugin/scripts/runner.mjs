@@ -25,6 +25,17 @@
 //                          on the desk, and exits non-zero when the run ended
 //                          with no pull request, at no hold, and nobody
 //                          stopped it. The laptop worker never runs it.
+//   sandbox                ALYDAS-780, S8: what a sandbox machine's unit runs
+//                          at every boot, never a person and never a laptop.
+//                          One start, then it shuts the machine down
+//                          With --gave-up (the unit's, once the command
+//                          kept crashing): ends the run and shuts down.
+//                          (lib/sandbox.mjs, infra/sandbox/README.md).
+//   git-credential <scope> <get|store|erase>
+//                          git's credential helper on a sandbox machine: it
+//                          asks the desk for an hour of GitHub access.
+//   gh <the real gh> ...   the `gh` on a sandbox session's PATH: the real one,
+//                          run with that hour's token.
 //
 // The worker holds no token: each turn of its loop reads credentials.json
 // again, as the hook's watcher does, for that turn's claim and the
@@ -75,12 +86,12 @@
 
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, openSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { accessSync, appendFileSync, chmodSync, closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CARRY_ON_TRIES, GAVE_UP, carriedOn, carryOnPrompt, carryOnReason, closingBeat } from './lib/carry-on.mjs';
-import { CREDENTIALS_FILE, ensurePrivateDir, isLive, pickCredential, pluginDataDir, sendsHeartbeat, writePrivateJson } from './lib/credentials.mjs';
-import { deskUrl, postJson } from './lib/desk.mjs';
+import { CREDENTIALS_FILE, ensurePrivateDir, isLive, pickCredential, pluginDataDir, readCredentials, saveCredential, sendsHeartbeat, writePrivateJson } from './lib/credentials.mjs';
+import { deskUrl, getJson, postJson } from './lib/desk.mjs';
 import { repoOf } from './lib/repo.mjs';
 import {
   ACK_RETRY_MS,
@@ -118,8 +129,46 @@ import {
 } from './lib/runner.mjs';
 import { isAlive, pulseBody, startedOf } from './lib/watch.mjs';
 import { gitFacts } from './lib/outcome.mjs';
-import { SENDS_VERSION, diedBeat, endedBeat, runName, runStartOf } from './lib/session.mjs';
+import { AGENT, SENDS_VERSION, diedBeat, endedBeat, runName, runStartOf } from './lib/session.mjs';
 import { branchFor, gitAuthEnv, withoutSecrets, wrapUpPlan } from './lib/wrap-up.mjs';
+import {
+  DONE_PATH,
+  DONE_RETRY_MS,
+  DONE_TIMEOUT_MS,
+  DONE_TRIES,
+  GIT_IDENTITY,
+  GIT_TOKEN_PATH,
+  GIT_TOKEN_TRIES,
+  HELPER_SAYS,
+  cloneFailed,
+  gitTokenRetryMs,
+  PAUSING_PATH,
+  PICKED_UP,
+  PICKUP_FAILED,
+  RUN_TOKEN_SCOPES,
+  SANDBOX_SESSION_ENV,
+  SETTING_UP,
+  STEPS,
+  afterCarry,
+  bootDecision,
+  cloneUrlOf,
+  credentialLines,
+  credentialScope,
+  credentialWanted,
+  pickupOf,
+  sandboxEnv,
+  gaveUpReason,
+  selfStopMs,
+  sessionDied,
+  setupFailed,
+  signedIn,
+  NO_SIGN_IN,
+  withoutTokens,
+  setupLimitMs,
+  setupTimedOut,
+  shutdownCommand,
+  stateOf,
+} from './lib/sandbox.mjs';
 
 const CLAIM_PATH = '/api/runner/laptop/claim';
 const CLAIMED_PATH = '/api/runner/laptop/claimed';
@@ -437,7 +486,14 @@ function foreground(command, args, { cwd, env, until = null }) {
 // but the closing: a run still open stays open, its state and its end record
 // stay, a give-up is written on the record (`gaveUp`, read by
 // `gaveUpReplyOf`), and one line says the run was left open.
-export async function carry({ worktree, session, until = null, env = process.env, outcome = null, leaveOpen = false }) {
+//
+// ALYDAS-780, S8. With `holdFor`, a wait at a hold is ended that many
+// milliseconds in while it is still unanswered, and carry ends `paused`:
+// nothing is written on the run's log, the question stays open, and the
+// hold is waited at again by whoever runs carry next (a sandbox machine,
+// which stops itself and is started on the answer). And the answer says how
+// carry ended (`ended`), which its callers before this did not read.
+export async function carry({ worktree, session, until = null, env = process.env, outcome = null, leaveOpen = false, holdFor = null }) {
   const lines = [];
   // F6 of the fix pass after Gate 8. A resume is said as it happens, before
   // the session runs, and is not kept among the lines carry ends with: main
@@ -466,7 +522,7 @@ export async function carry({ worktree, session, until = null, env = process.env
         writePrivateJson(outcome, { pid: process.pid, ended, at: Date.now() });
       } catch {}
     }
-    return { code: 0, lines: [...lines, line] };
+    return { code: 0, lines: [...lines, line], ended };
   };
   for (;;) {
     const held = heldPhase(ledgersIn(worktree));
@@ -515,7 +571,12 @@ export async function carry({ worktree, session, until = null, env = process.env
     }
     last = heldKey(held);
     const pipeline = [PIPELINE_SCRIPT, '--root', held.root];
-    const waited = await foreground('python3', [...pipeline, 'hold', held.slug, String(held.n)], { cwd: worktree, env: holdEnv, until });
+    const pauseAt = Number.isFinite(holdFor) && holdFor > 0 ? new Date(Date.now() + holdFor) : null;
+    const pauses = pauseAt !== null && (until === null || pauseAt.getTime() < until.getTime());
+    const waited = await foreground('python3', [...pipeline, 'hold', held.slug, String(held.n)], { cwd: worktree, env: holdEnv, until: pauses ? pauseAt : until });
+    if (waited.cut && pauses) {
+      return ends('paused', `Phase ${held.n} is still waiting on the desk ${Math.round(holdFor / 1000)} seconds into its hold, so the wait stops here. The question stays open on the desk.`);
+    }
     if (waited.cut) {
       await foreground('python3', [...pipeline, 'log', held.slug, outOfTime(held.n), '--phase', String(held.n)], { cwd: worktree, env: holdEnv });
       return ends('out-of-time', outOfTime(held.n));
@@ -925,6 +986,35 @@ function logLine(files, line) {
 
 const errorText = (error) => (error instanceof Error ? error.message : 'unknown error');
 
+// ALYDAS-780, S8. Claude Code for a start, as the laptop worker launches it
+// and as a sandbox machine does: one prompt, as the session `session`, in
+// `worktree`, with `env` and nothing else, in a process group of its own,
+// what it prints appended to `log`. Answers the child once it runs, with a
+// promise of its exit code, or no child and the error when it could not be
+// started.
+async function spawnSession({ prompt, session, worktree, env, log }) {
+  const out = openSync(log, 'a', 0o600);
+  let child;
+  try {
+    child = spawn('claude', claudeArgs(prompt, session), { cwd: worktree, env, detached: true, stdio: ['ignore', out, out] });
+  } finally {
+    closeSync(out);
+  }
+  const exited = new Promise((resolve) => child.once('exit', (code) => resolve(code)));
+  const error = await new Promise((resolve) => {
+    child.once('spawn', () => resolve(null));
+    child.once('error', (failed) => resolve(failed));
+  });
+  return error === null ? { child, exited, error: null } : { child: null, exited: null, error };
+}
+
+// The ended beat of a start whose session never ran. No hook wrote a state
+// for it, so the beat is made here, for the session the start was given.
+function unlaunchedBeat(id, session) {
+  const body = diedBeat({ sessionId: session, run: runName(session, Date.now()), last: null }, null, id);
+  return body === null ? null : { ...body, session };
+}
+
 // A worktree beside the repository at origin's default branch, detached: the
 // session makes its own branch.
 async function makeWorktree(root, path) {
@@ -1244,26 +1334,15 @@ async function work(jobFile, nonce) {
   async function launch(entry, id, began) {
     const { prompt, ...rest } = began;
     file(id, { ...rest, launching: true });
-    const out = openSync(join(files.logs, `${id}.log`), 'a', 0o600);
-    let child;
-    try {
-      child = spawn('claude', claudeArgs(prompt, began.session), {
-        cwd: began.worktree,
-        env: claudeEnv(process.env, { credentials, desk: entry.desk, start: { id, item: began.item ?? '', budgetUsd: began.budgetUsd ?? null } }),
-        detached: true,
-        stdio: ['ignore', out, out],
-      });
-    } finally {
-      closeSync(out);
-    }
-    const spawned = await new Promise((resolve) => {
-      child.once('spawn', () => resolve(true));
-      child.once('error', (error) => {
-        logLine(files, `could not start claude for ${id}: ${errorText(error)}`);
-        resolve(false);
-      });
+    const { child, error } = await spawnSession({
+      prompt,
+      session: began.session,
+      worktree: began.worktree,
+      env: claudeEnv(process.env, { credentials, desk: entry.desk, start: { id, item: began.item ?? '', budgetUsd: began.budgetUsd ?? null } }),
+      log: join(files.logs, `${id}.log`),
     });
-    if (!spawned) {
+    if (child === null) {
+      logLine(files, `could not start claude for ${id}: ${errorText(error)}`);
       // The desk reads the start as started, and no session will report.
       await endUnlaunched(id, began.session);
       await clearWorktree(job.root, worktreePath(job.root, id));
@@ -1280,10 +1359,10 @@ async function work(jobFile, nonce) {
   // acknowledgement named.
   async function endUnlaunched(id, session) {
     try {
-      const body = diedBeat({ sessionId: session, run: runName(session, Date.now()), last: null }, null, id);
+      const body = unlaunchedBeat(id, session);
       const entry = pickCredential(job.dataDir, job.repo, { desk: job.desk });
       if (body === null || !isLive(entry) || !sendsHeartbeat(entry)) return;
-      const reply = await postJson(`${entry.desk}${HEARTBEAT_PATH}`, { ...body, session }, { token: entry.token }).catch(() => null);
+      const reply = await postJson(`${entry.desk}${HEARTBEAT_PATH}`, body, { token: entry.token }).catch(() => null);
       logLine(files, `${id} was acknowledged and never launched, so the runner sent its ended beat (${reply === null ? 'it did not reach the desk' : reply.status})`);
     } catch (error) {
       logLine(files, `could not end ${id} on the desk: ${errorText(error)}`);
@@ -1337,6 +1416,529 @@ async function work(jobFile, nonce) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// ALYDAS-780, S8. What a sandbox machine runs: `runner.mjs sandbox`, one start
+// and then the machine shuts itself down. The rules are lib/sandbox.mjs's;
+// here are the processes, the network, the clock and the files.
+
+function sandboxFiles(dataDir) {
+  const dir = join(dataDir, 'sandbox');
+  return { dir, state: join(dir, 'state.json'), logs: join(dir, 'logs'), bin: join(dir, 'bin') };
+}
+
+// The hour of GitHub access, asked of the desk with the run's token out of
+// the credential store: `{ token }`, or `{ token: null, why }` with a
+// sentence that repeats nothing the desk answered. Never kept anywhere.
+// A desk that is busy (a 5xx, a 429) or cannot be reached is asked
+// GIT_TOKEN_TRIES times; a refusal is final at once.
+async function hourOfGitHub(env) {
+  const dataDir = dataDirOf(env);
+  const desk = pinnedDesk(env);
+  const start = runStartOf(env);
+  if (dataDir === null || desk === null || start === null) return { token: null, why: 'this is not a sandbox run: its desk, its start or its token is not named.' };
+  const bare = (one) => String(one ?? '').replace(/\/+$/, '');
+  const entry = readCredentials(dataDir).entries.find((one) => bare(one.desk) === bare(desk) && isLive(one)) ?? null;
+  if (entry === null) return { token: null, why: "this machine holds no live token of its run's." };
+  let answer = null;
+  for (let tries = 1; tries <= GIT_TOKEN_TRIES; tries += 1) {
+    answer = await postJson(`${desk}${GIT_TOKEN_PATH}`, { start }, { token: entry.token, timeoutMs: 30_000 }).catch(() => null);
+    if (answer !== null && answer.status < 500 && answer.status !== 429) break;
+    if (tries < GIT_TOKEN_TRIES) await sleep(gitTokenRetryMs(env));
+  }
+  if (answer === null) return { token: null, why: 'the desk could not be reached for GitHub access.' };
+  if (answer.status !== 200) return { token: null, why: `the desk gave no GitHub access (it answered ${answer.status}).` };
+  const lines = credentialLines(answer.json?.token);
+  return lines === null ? { token: null, why: 'the desk answered with no GitHub access that could be read.' } : { token: answer.json.token, lines };
+}
+
+// `runner.mjs git-credential <scope> <get|store|erase>`: git's credential
+// helper on a sandbox machine. git runs it each time it needs to sign in to
+// the clone's host, and it asks the desk each time: the answer goes to git on
+// stdout in git's own format, and to nothing else.
+async function gitCredential(scope, operation) {
+  let input = '';
+  for await (const chunk of process.stdin) input += chunk;
+  if (operation !== 'get') return 0;
+  if (!credentialWanted(operation, input, String(scope ?? ''))) return 1;
+  const got = await hourOfGitHub(process.env);
+  if (got.token === null) {
+    process.stderr.write(`${HELPER_SAYS}${got.why}\n`);
+    return 1;
+  }
+  await new Promise((resolve) => process.stdout.write(got.lines, resolve));
+  return 0;
+}
+
+// `runner.mjs gh <the real gh> <its arguments>`: what the `gh` first on a
+// sandbox session's PATH runs. gh reads no git credential helper, so it is
+// handed the hour's token in its own environment, asked of the desk for this
+// one call.
+async function gh(real, args) {
+  const got = await hourOfGitHub(process.env);
+  if (got.token === null) {
+    process.stderr.write(`${HELPER_SAYS}${got.why}\n`);
+    return 1;
+  }
+  return await new Promise((resolve) => {
+    const child = spawn(real, args, { env: { ...process.env, GH_TOKEN: got.token }, stdio: 'inherit' });
+    child.once('error', () => resolve(127));
+    child.once('exit', (code) => resolve(code ?? 1));
+  });
+}
+
+// The first `gh` on PATH that is not the plugin's own.
+function realGh(path, shims) {
+  for (const dir of String(path ?? '').split(':')) {
+    if (dir === '' || dir === shims) continue;
+    try {
+      accessSync(join(dir, 'gh'), constants.X_OK);
+      return join(dir, 'gh');
+    } catch {}
+  }
+  return null;
+}
+
+// What the desk says of the hold the run waits at (lib/sandbox.mjs
+// bootDecision's `hold`), read as the pipeline's own `hold` reads it.
+async function holdOnDesk(worktree, pickup) {
+  const ledgers = ledgersIn(worktree);
+  const held = heldPhase(ledgers);
+  if (held === null) return 'none';
+  const phase = ledgers.find((one) => one.run?.slug === held.slug)?.run?.phases?.find((one) => one?.n === held.n) ?? null;
+  const ask = typeof phase?.hold?.ask === 'string' ? phase.hold.ask : '';
+  if (ask === '') return 'waiting';
+  const query = new URLSearchParams({ id: ask, run: held.slug }).toString();
+  const answer = await getJson(`${pickup.desk}/api/asks?${query}`, { token: pickup.token }).catch(() => null);
+  const said = answer !== null && answer.status === 200 ? answer.json?.ask?.answer : null;
+  if (typeof said !== 'string' || said === '') return 'waiting';
+  // An Ask that ran out is a stop (the pipeline's EXPIRED_ANSWER).
+  return said === 'expired' ? 'stopped' : 'answered';
+}
+
+export async function sandbox({ env = process.env, gaveUp = false } = {}) {
+  const say = (line) => process.stdout.write(`${String(line)}\n`);
+  const pickup = pickupOf(env);
+  // The unit gave up on the command: marked before anything else, so a boot
+  // after this one launches nothing even when this one gets no further.
+  let marker = null;
+  try {
+    const dir = sandboxFiles(pluginDataDir(env)).dir;
+    marker = join(dir, 'gave-up');
+    if (gaveUp) {
+      ensurePrivateDir(dir);
+      writeFileSync(marker, `${new Date().toISOString()}\n`, { mode: 0o600 });
+    }
+  } catch {}
+  // What the unit's environment held, for the session's. Then this process,
+  // and everything it runs but the session, lets go of the pickup's answer
+  // and the Claude sign-in.
+  const base = { ...env };
+  for (const name of [PICKED_UP, PICKUP_FAILED, ...SANDBOX_SESSION_ENV]) delete process.env[name];
+
+  // `why` is said with it: the line a person reads on the machine's console.
+  const shutDown = async (why) => {
+    const command = shutdownCommand(env, process.platform);
+    if (command === null) {
+      say('This is not a sandbox machine, so nothing is shut down.');
+      return 0;
+    }
+    say(`Shutting the machine down: ${why}.`);
+    const asked = await ran(command[0], command.slice(1), { env: process.env, timeout: 60_000 });
+    if (!asked.ok) say('The shutdown could not be asked for, so the machine stays up until the desk stops or deletes it.');
+    return 0;
+  };
+
+  if (!pickup.ok) {
+    say(`This machine has no run to do: ${pickup.why}`);
+    return await shutDown('it has no run to do');
+  }
+
+  const dataDir = pluginDataDir(env);
+  const files = sandboxFiles(dataDir);
+  for (const dir of [files.dir, files.logs, files.bin]) ensurePrivateDir(dir);
+  // The run's token, in the one store a session reads it from. A later boot
+  // is handed a new one, which replaces the last.
+  saveCredential(dataDir, { desk: pickup.desk, appId: pickup.app.id, appName: pickup.app.name, repo: pickup.repository, token: pickup.token, expiresAt: pickup.expiresAt, scopes: [...RUN_TOKEN_SCOPES] });
+  const credentials = join(dataDir, CREDENTIALS_FILE);
+  // What the credential helper and the plugin's gh read, in every git and gh
+  // this process runs.
+  process.env.ALYDASH_CREDENTIALS = credentials;
+  process.env.ALYDASH_URL = pickup.desk;
+  process.env.ALYDASH_WORK_ITEM = pickup.start.item;
+  const self = fileURLToPath(import.meta.url);
+  const real = realGh(env.PATH, files.bin);
+  if (real === null) rmSync(join(files.bin, 'gh'), { force: true });
+  else {
+    writeFileSync(join(files.bin, 'gh'), `#!/bin/sh\nexec "${process.execPath}" "${self}" gh "${real}" "$@"\n`, { mode: 0o700 });
+    chmodSync(join(files.bin, 'gh'), 0o700);
+  }
+  process.env.PATH = [files.bin, ...String(env.PATH ?? '').split(':').filter((dir) => dir !== '' && dir !== files.bin)].join(':');
+  const sessionEnv = sandboxEnv(base, { credentials, desk: pickup.desk, start: pickup.start, shims: files.bin });
+
+  // Gate 8 (correctness 12). The desk's done takes the run's token away as
+  // it deletes the machine. So a 401 that follows a done the desk did not
+  // answer (it took longer than this waited, or the connection went) says
+  // that done was taken, and is said so.
+  const told = async (path, what) => {
+    let last = 'it could not be reached';
+    let unanswered = false;
+    for (let tries = 1; tries <= DONE_TRIES; tries += 1) {
+      const answer = await postJson(`${pickup.desk}${path}`, { start: pickup.start.id }, { token: pickup.token, timeoutMs: DONE_TIMEOUT_MS }).catch(() => null);
+      if (answer !== null && answer.status >= 200 && answer.status < 300) {
+        say(`The desk was told ${what} (${answer.status}).`);
+        return true;
+      }
+      if (answer !== null && answer.status === 401 && unanswered && path === DONE_PATH) {
+        say(`The desk no longer takes the run's token (401) after a ${what} it did not answer: it takes the token away once it has ${what}, so ${what} is read as taken.`);
+        return true;
+      }
+      if (answer === null) unanswered = true;
+      last = answer === null ? 'it could not be reached' : `the last answered ${answer.status}`;
+      if (tries < DONE_TRIES) await sleep(DONE_RETRY_MS);
+    }
+    say(`The desk did not take ${what} in ${DONE_TRIES} tries (${last}), so the machine shuts down regardless and the desk's own pass finds it.`);
+    return false;
+  };
+
+  let state = null;
+  const write = (next) => {
+    state = { ...next, at: Date.now() };
+    writePrivateJson(files.state, state);
+  };
+
+  // Gate 8 (security F9). The run the machine opens for its start before the
+  // repository's setup runs, which may take 45 minutes: the desk holds an
+  // item for a machine that has shown no run for 15, and past that a new
+  // press deleted a machine that was working. The beat names the start, so
+  // the run joins it, and the desk holds the item as it does for any live
+  // run. It is the hook's own beat path and body, sent by the command since
+  // no session is there yet. Its name is filed first, so a boot after a crash
+  // beats the same run. It is ended once the session's own run is on the
+  // desk, or with the reason when the start fails before that.
+  const setupOpen = () => typeof state?.setup?.run === 'string' && state.setup.ended !== true;
+  const setupBeat = (more = {}) => postJson(`${pickup.desk}${HEARTBEAT_PATH}`, { run: state.setup.run, agent: AGENT, statusLine: SETTING_UP, branch: null, start: pickup.start.id, ...more }, { token: pickup.token }).then((answer) => answer.status, () => null);
+  const endSetup = async (reply = null) => {
+    const status = await setupBeat({ ended: true, ...(reply === null ? {} : { reply }) });
+    write({ ...state, setup: { ...state.setup, ended: true } });
+    return status;
+  };
+  // Whether the session's hook has had the desk's answer to a beat: it files
+  // its state only then, and the record of a turn's end after that. (A
+  // session that ended at a hold ends its own run and takes its state away;
+  // the record stays, and the pipeline's run is the one still open.)
+  const sessionReported = () =>
+    Number.isFinite(readJson(join(dataDir, 'sessions', `${state.session}.json`))?.lastBeatAt) || existsSync(join(dataDir, 'sessions', `${state.session}.last.json`));
+
+  // The start is over without a session to say so: a run that ended with the
+  // reason, then done, then the shutdown.
+  const fail = async (reason, session = null) => {
+    const why = withoutTokens(String(reason), pickup.token).slice(0, 280);
+    say(why);
+    const body = setupOpen() ? null : unlaunchedBeat(pickup.start.id, session ?? randomUUID());
+    // The run the machine opened for the setup is the one that says why.
+    if (setupOpen()) say(endedThere('The start has no session', 'the machine', await endSetup(why)));
+    if (body !== null) {
+      const answer = await postJson(`${pickup.desk}${HEARTBEAT_PATH}`, { ...body, reply: why }, { token: pickup.token }).catch(() => null);
+      say(endedThere('The start has no session', 'the machine', answer === null ? null : answer.status));
+    }
+    if (state !== null) write({ ...state, ended: 'failed' });
+    await told(DONE_PATH, 'done');
+    return await shutDown('the start failed');
+  };
+
+  // The session ended before it finished a turn (see where it is called).
+  // The run is ended with the reason: the session's own run when its first
+  // hook opened one, else one made for the start, as `fail` makes it. What
+  // was committed, if anything was, is pushed all the same, so nothing is
+  // lost with the machine. Then done, and the shutdown.
+  const failSession = async (code) => {
+    let tail = '';
+    try {
+      tail = readFileSync(join(files.logs, 'session.log'), 'utf8').slice(-4_000);
+    } catch {}
+    // Tokens out before the cut, so a cut never leaves half of one.
+    for (const name of SANDBOX_SESSION_ENV) tail = withoutSecrets(tail, base[name]);
+    const why = withoutTokens(sessionDied(code, withoutTokens(tail, pickup.token)), pickup.token).slice(0, 280);
+    say(why);
+    // The session's own run, when it opened one, is the one that says why:
+    // the machine's is ended first, while that one is still open.
+    if (setupOpen() && sessionReported()) await endSetup();
+    const closed = await closeRun({ dataDir, session: state.session, worktree: state.worktree, start: pickup.start.id, reply: why, desk: pickup.desk }).catch(() => null);
+    if (closed !== null) say(endedThere("The session's run was still open on the desk", 'the machine', closed.status));
+    else if (setupOpen()) say(endedThere('The session opened no run on the desk', 'the machine', await endSetup(why)));
+    else {
+      const body = unlaunchedBeat(pickup.start.id, state.session);
+      const answer = body === null ? null : await postJson(`${pickup.desk}${HEARTBEAT_PATH}`, { ...body, reply: why }, { token: pickup.token }).catch(() => null);
+      say(endedThere('The session opened no run on the desk', 'the machine', answer === null ? null : answer.status));
+    }
+    const wrapped = await wrapUp({ worktree: state.worktree, session: state.session, env: process.env }).catch(() => null);
+    for (const line of wrapped?.lines ?? ['What the session committed, if anything, could not be pushed.']) say(line);
+    write({ ...state, ended: 'failed' });
+    await told(DONE_PATH, 'done');
+    return await shutDown('the start failed');
+  };
+
+  let fileText = null;
+  let unread = false;
+  try {
+    fileText = existsSync(files.state) ? readFileSync(files.state, 'utf8') : null;
+  } catch {
+    unread = true;
+  }
+  const read = unread ? { kind: 'corrupt' } : stateOf(fileText);
+  const launchedBefore = read.kind === 'ok' && STEPS.indexOf(read.state.step) >= STEPS.indexOf('launching') && read.state.start === pickup.start.id;
+
+  // No process of the run's session may still be at work when its session is
+  // resumed or its run is wrapped up: the one this command launched (filed
+  // in its state) and the one the session's hook filed for its watcher (a
+  // session resumed here). Each by its pid and the instant it started, so a
+  // pid given to another process since is not waited for.
+  const sessionGone = async (of) => {
+    const watch = readJson(join(dataDir, 'sessions', `${of.session}.watch.json`));
+    const filed = [
+      { pid: of.pid, started: of.started },
+      { pid: watch?.pid, started: watch?.started },
+    ].filter((one) => Number.isInteger(one.pid) && one.pid > 0 && one.pid !== process.pid);
+    let said = false;
+    for (;;) {
+      let alive = null;
+      for (const one of filed) {
+        if (isAlive(one.pid) && (await startedOf(one.pid)) === one.started) alive = one;
+      }
+      if (alive === null) return;
+      if (!said) say(`Process ${alive.pid}, this run's session is still at work, so nothing is launched, resumed or wrapped up until it is gone.`);
+      said = true;
+      await sleep(1_000);
+    }
+  };
+
+  const gaveUpBefore = marker !== null && existsSync(marker);
+  // Given up: the run is ended with the reason, what there is is pushed, the
+  // desk is told done, and the machine shuts down whatever came of each.
+  const giveUp = async () => {
+    try {
+      const reason = gaveUpReason();
+      say(reason);
+      const known = read.kind === 'ok' && read.state.start === pickup.start.id ? read.state : null;
+      if (known !== null) state = known;
+      const ran = known !== null && STEPS.indexOf(known.step) >= STEPS.indexOf('launching');
+      if (ran) {
+        // A session still at work is ended: nothing is left to look after it.
+        const watch = readJson(join(dataDir, 'sessions', `${known.session}.watch.json`));
+        const filed = [known, watch].filter((one) => Number.isInteger(one?.pid) && one.pid > 0 && one.pid !== process.pid);
+        for (const signal of ['SIGTERM', 'SIGKILL']) {
+          let alive = false;
+          for (const one of filed) {
+            if (!isAlive(one.pid) || (await startedOf(one.pid)) !== one.started) continue;
+            alive = true;
+            for (const target of [-one.pid, one.pid]) {
+              try {
+                process.kill(target, signal);
+              } catch {}
+            }
+          }
+          if (!alive) break;
+          await sleep(2_000);
+        }
+      }
+      if (ran && setupOpen() && sessionReported()) await endSetup();
+      const closed = ran ? await closeRun({ dataDir, session: known.session, worktree: known.worktree, start: pickup.start.id, reply: reason, desk: pickup.desk }).catch(() => null) : null;
+      if (closed !== null) say(endedThere("The session's run was still open on the desk", 'the machine', closed.status));
+      else if (setupOpen()) say(endedThere('The start has no run of a session open on this machine', 'the machine', await endSetup(reason)));
+      else {
+        const body = unlaunchedBeat(pickup.start.id, randomUUID());
+        const answer = await postJson(`${pickup.desk}${HEARTBEAT_PATH}`, { ...body, reply: reason }, { token: pickup.token }).catch(() => null);
+        say(endedThere('The start has no run open on this machine', 'the machine', answer === null ? null : answer.status));
+      }
+      if (ran && existsSync(known.worktree)) {
+        const wrapped = await wrapUp({ worktree: known.worktree, session: known.session, env: process.env }).catch(() => null);
+        for (const line of wrapped?.lines ?? ['What the session committed could not be pushed.']) say(line);
+      }
+      if ((await told(DONE_PATH, 'done')) && state !== null) write({ ...state, ended: 'failed' });
+    } catch (error) {
+      say(`Giving up did not get to its end: ${errorText(error)}`);
+    }
+    return await shutDown('the runner gave up');
+  };
+  if (bootDecision({ pickup, state: read, hold: null, gaveUp: gaveUp || gaveUpBefore }).act === 'gave-up') return await giveUp();
+
+  // No sign-in, no session: not a crash to be tried again. The run is ended
+  // for it, with the run's token, and the machine shuts down once.
+  if (!signedIn(base)) return await fail(NO_SIGN_IN);
+
+  let hold = null;
+  if (launchedBefore) {
+    await sessionGone(read.state);
+    hold = await holdOnDesk(read.state.worktree, pickup);
+  }
+  const decision = bootDecision({ pickup, state: read, hold });
+  if (decision.act === 'fail') return await fail(decision.says);
+  if (read.kind === 'ok') state = read.state;
+
+  if (decision.act === 'first-boot' || decision.act === 'set-up') {
+    const clone = join(String(env.HOME ?? ''), 'alydash-sandbox', pickup.repository.split('/')[1]);
+    if (state === null) {
+      write({ v: 1, start: pickup.start.id, repository: pickup.repository, clone, worktree: worktreePath(clone, pickup.start.id), session: randomUUID(), item: pickup.start.item, budgetUsd: pickup.start.budgetUsd, skill: pickup.skill, step: 'new' });
+    }
+    try {
+      if (state.step === 'new') {
+        // No token is in the address, an argument or a file: git asks the
+        // helper, and no other helper of the machine's is asked or told.
+        rmSync(state.clone, { recursive: true, force: true });
+        mkdirSync(dirname(state.clone), { recursive: true });
+        const url = cloneUrlOf(pickup.repository);
+        const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+        const asked = await ran('git', ['ls-remote', '--get-url', url], { env: gitEnv, timeout: 10_000 });
+        const scope = credentialScope(asked.ok ? asked.out : url) ?? credentialScope(url);
+        const helper = `!"${process.execPath}" "${self}" git-credential ${scope}`;
+        const cloned = await ran('git', ['-c', 'credential.helper=', '-c', `credential.${scope}.helper=${helper}`, 'clone', '--quiet', url, state.clone], { env: gitEnv, timeout: 30 * 60_000 });
+        if (!cloned.ok) return await fail(cloneFailed(cloned.err), state.session);
+        for (const [name, value] of [['credential.helper', ''], [`credential.${scope}.helper`, helper], ['user.name', GIT_IDENTITY.name], ['user.email', GIT_IDENTITY.email]]) {
+          const set = await git(state.clone, ['config', '--local', name, value], 5_000);
+          if (!set.ok) throw new Error("git would not take the clone's configuration.");
+        }
+        write({ ...state, step: 'cloned' });
+        say(`Cloned ${pickup.repository}.`);
+      }
+      if (state.step === 'cloned') {
+        // A worktree a boot before this one began and did not finish.
+        if (existsSync(state.worktree)) await clearWorktree(state.clone, state.worktree);
+        await makeWorktree(state.clone, state.worktree);
+        const script = join(state.worktree, 'scripts', 'sandbox-setup.sh');
+        if (existsSync(script)) {
+          if (state.setup === undefined) write({ ...state, setup: { run: runName(state.session, Date.now()) } });
+          if (setupOpen()) {
+            const status = await setupBeat();
+            say(status !== null && status >= 200 && status < 300 ? `The desk was told the machine is setting the repository up (${status}).` : `The desk could not be told the machine is setting the repository up (${status === null ? 'it could not be reached' : `it answered ${status}`}); the setup runs all the same.`);
+          }
+          say("Running the repository's scripts/sandbox-setup.sh.");
+          const log = join(files.logs, 'setup.log');
+          const out = openSync(log, 'a', 0o600);
+          let code = null;
+          let late = false;
+          const limit = setupLimitMs(env);
+          try {
+            code = await new Promise((resolve) => {
+              // In a group of its own, so what it started is stopped with it.
+              const child = spawn('bash', [script], { cwd: state.worktree, env: process.env, detached: true, stdio: ['ignore', out, out] });
+              const timer = setTimeout(() => {
+                late = true;
+                for (const target of [-child.pid, child.pid]) {
+                  try {
+                    process.kill(target, 'SIGKILL');
+                  } catch {}
+                }
+              }, limit);
+              child.once('error', () => {
+                clearTimeout(timer);
+                resolve(null);
+              });
+              child.once('exit', (exit) => {
+                clearTimeout(timer);
+                resolve(exit);
+              });
+            });
+          } finally {
+            closeSync(out);
+          }
+          if (late) return await fail(setupTimedOut(limit), state.session);
+          if (code !== 0) {
+            const whole = readFileSync(log, 'utf8');
+            return await fail(setupFailed(code, whole.slice(-4_000)), state.session);
+          }
+        }
+        write({ ...state, step: 'ready' });
+      }
+    } catch (error) {
+      return await fail(`The machine could not make the run's checkout: ${errorText(error)}`, state.session);
+    }
+    // One session, for the one start. Filed as being launched before it is,
+    // so a restart never launches a second.
+    write({ ...state, step: 'launching' });
+    const { child, exited, error } = await spawnSession({ prompt: pickup.start.prompt, session: state.session, worktree: state.worktree, env: sessionEnv, log: join(files.logs, 'session.log') });
+    if (child === null) return await fail(`Claude Code could not be started on the machine: ${errorText(error)}`, state.session);
+    write({ ...state, step: 'launched', pid: child.pid, started: await startedOf(child.pid) });
+    say(`Began ${pickup.start.id} as session ${state.session} in ${state.worktree}.`);
+    // The machine's own run for the setup is ended as soon as the session's
+    // run is on the desk, and not before: the start always has a run open.
+    let over = false;
+    const handedOn = (async () => {
+      while (setupOpen() && !over) {
+        if (sessionReported()) await endSetup();
+        else await sleep(500);
+      }
+    })();
+    const code = await exited;
+    over = true;
+    await handedOn;
+    // What the session left running goes with it, as it does when a job's step ends.
+    try {
+      process.kill(-child.pid, 'SIGTERM');
+    } catch {}
+    await sessionGone(state);
+    // Gate 8 (correctness 5). A session that ended before it finished a turn
+    // did no run: a sign-in Claude Code could not use, an account over its
+    // usage, a crash at launch. No hook of it ran at all, or it ended with a
+    // failing exit and neither a turn's end nor the session's was recorded.
+    // That is a failed start with a reason, and never a run that is done.
+    const hookFile = (suffix) => join(dataDir, 'sessions', `${state.session}${suffix}`);
+    const reported = ['.json', '.last.json', '.end.json'].some((suffix) => existsSync(hookFile(suffix)));
+    const turned = existsSync(hookFile('.last.json')) || existsSync(hookFile('.end.json')) || readJson(hookFile('.json'))?.ended === true;
+    if (!reported || (code !== 0 && !turned)) return await failSession(code);
+  } else {
+    say(
+      decision.act === 'resume'
+        ? `Started again, and the hold was answered on the desk: session ${state.session} carries on.`
+        : decision.act === 'wait'
+          ? 'Started again, and the hold is not answered yet: waiting at it again.'
+          : decision.act === 'finish'
+            ? 'Started again, and the run is over: wrapping up.'
+            : `Started again: session ${state.session} is carried on by the rules of a run that ended.`,
+    );
+  }
+
+  // A session that reported in the instant it ended, or at a boot before
+  // this one that was cut short: its own run is on the desk, so the machine's
+  // run for the setup is ended here.
+  if (setupOpen() && sessionReported()) await endSetup();
+
+  // The session ended. The carry rules decide what follows, as they do for a
+  // job on GitHub Actions: carried on now, held at a question, or over. A run
+  // filed as over already is only wrapped up.
+  if (state.ended !== 'done' && state.ended !== 'failed') {
+    const carried = await carry({ worktree: state.worktree, session: state.session, env: sessionEnv, leaveOpen: true, holdFor: selfStopMs(env) });
+    for (const line of carried.lines) say(line);
+    if (afterCarry(carried.ended) === 'pause') {
+      const held = heldPhase(ledgersIn(state.worktree));
+      write({ ...state, paused: { at: Date.now(), phase: held?.n ?? null } });
+      // Before the machine stops: every branch the session committed on goes
+      // to origin, as a job's last step pushes at a hold (the run stays
+      // open). So a Stop pressed while the machine is off, which deletes it,
+      // loses no commit. A push that was refused is written on the run's own
+      // log, where its board and its beats read it, and the machine pauses
+      // all the same.
+      const pushed = await wrapUp({ worktree: state.worktree, session: state.session, env: process.env }).catch(() => null);
+      for (const line of pushed?.lines ?? []) say(line);
+      const lost = pushed === null ? 'What the session committed could not be pushed before the machine paused.' : (pushed.lines.find((line) => line.includes('could not be pushed')) ?? null);
+      if (lost !== null && held !== null) {
+        const note = `The machine paused with commits that are only on it. ${lost}`.slice(0, 600);
+        await foreground('python3', [PIPELINE_SCRIPT, '--root', held.root, 'log', held.slug, note, '--phase', String(held.n)], { cwd: state.worktree, env: { ...sessionEnv, CLAUDE_CODE_SESSION_ID: state.session } });
+      }
+      await told(PAUSING_PATH, 'the machine is pausing');
+      return await shutDown('the run waits at a hold');
+    }
+    await sessionGone(state);
+  }
+  if (state.ended !== 'failed') {
+    const wrapped = await wrapUp({ worktree: state.worktree, session: state.session, env: process.env });
+    for (const line of wrapped.lines) say(line);
+    const { paused: _paused, ...rest } = state;
+    write({ ...rest, ended: 'done' });
+  }
+  await told(DONE_PATH, 'done');
+  return await shutDown('the run is over');
+}
+
 function dataArgOf(argv) {
   const at = argv.indexOf('--data');
   return at === -1 ? undefined : argv[at + 1];
@@ -1363,6 +1965,9 @@ async function main(argv) {
       for (const line of lines) process.stdout.write(`${line}\n`);
       return code;
     }
+    if (argv[0] === 'sandbox') return await sandbox({ gaveUp: argv.includes('--gave-up') });
+    if (argv[0] === 'git-credential') return await gitCredential(argv[1], argv[2]);
+    if (argv[0] === 'gh' && argv[1]) return await gh(argv[1], argv.slice(2));
     const run = argv[0] === 'stop' ? stop : start;
     const { code, lines } = await run({ dataArg: dataArgOf(argv) });
     for (const line of lines) process.stdout.write(`${line}\n`);

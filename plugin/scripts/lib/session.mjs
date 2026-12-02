@@ -539,6 +539,22 @@ function bodyBefore(state, branch, idle, link, ended) {
 // `START_ID`, copied), so a stray value is never a refused beat.
 const START_ID = /^[A-Za-z0-9_-]{1,100}$/;
 
+// ALYDAS-780, Gate 8 (fix 10). The budget a session states on its beats, or
+// null: the start's, from ALYDASH_RUN_BUDGET, and only where the runner says
+// to state it (ALYDASH_RUN_STATES_BUDGET=1, which the `sandbox` command sets
+// and no other runner does). A Sandboxed machine opens a run of its own for
+// its start before the session exists, and the desk gives a start's budget
+// to the run that joins it first and the app's default to the next, so the
+// session says the start's itself: a stated budget is what the desk takes.
+// A laptop's or a job's session states none, as before.
+export const STATES_BUDGET = 'ALYDASH_RUN_STATES_BUDGET';
+export function statedBudgetOf(env) {
+  if (String(env?.[STATES_BUDGET] ?? '').trim() !== '1' || runStartOf(env) === null) return null;
+  const stated = String(env?.ALYDASH_RUN_BUDGET ?? '').trim();
+  const budget = stated === '' ? NaN : Number(stated);
+  return Number.isFinite(budget) && budget > 0 ? budget : null;
+}
+
 export function runStartOf(env) {
   const named = String(env?.ALYDASH_RUN_START ?? '').trim();
   return START_ID.test(named) ? named : null;
@@ -706,6 +722,10 @@ export function decide(event, input, state, now, env = {}) {
   if (outcome !== null) next.outcomeSent = outcomeKey(outcome);
   const start = runStartOf(env);
   if (start !== null) beat.start = start;
+  // On every beat: the desk reads it on the beat that makes the run, and
+  // this side does not know which that is.
+  const budget = statedBudgetOf(env);
+  if (budget !== null) beat.budgetUsd = budget;
   next.lastBeatAt = now;
   if (turningWorking) next.wokeAt = now;
   next.last = { ...beat };
