@@ -27,6 +27,15 @@
 //   - it has been carried on fewer than CARRY_ON_TRIES times.
 //
 // A session that ended early with nothing of its own running is not resumed.
+//
+// ALYDAS-780, after the first real machine (2 December 2026). A correction
+// to the first lines above, which were measured on claude 2.1.332. On
+// 2.1.333 a headless session whose turn ended with a command still running
+// in the background does not exit: its process stays for as long as the
+// command runs, and it is then given another turn. The end record is written
+// at the Stop all the same, and a sandbox machine reads it, beside the
+// state's `idle`, to tell a session whose turn is over at a hold from one
+// still at work (lib/sandbox.mjs turnOverAtHold). These rules are unchanged.
 
 import { COULD_NOT_FINISH } from './could-not-finish.mjs';
 import { diedBeat, runStartOf } from './session.mjs';

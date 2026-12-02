@@ -255,6 +255,12 @@ export function claimEnds(reply) {
 // the runner resumes the same session with the answer as its next prompt
 // (`resumeArgs`). A stop or an expired Ask ends the hold as it does today,
 // and nothing is resumed.
+//
+// ALYDAS-780, after the first real machine (2 December 2026). A correction:
+// that was claude 2.1.332. On 2.1.333 the session's turn ends at the hold
+// and its process does not, and the hold it ran lives on with it until a
+// person answers. A sandbox machine ends such a session itself, the hold
+// with it, and then waits as above (lib/sandbox.mjs turnOverAtHold).
 
 // The plugin's own pipeline, the one the start's prompt runs
 // (/alydash:feature-pipeline): its `hold` is what the runner waits with.

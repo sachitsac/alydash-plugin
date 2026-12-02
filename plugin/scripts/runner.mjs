@@ -83,6 +83,15 @@
 // with the give-up line as its reply when it gave up. The plugin's data
 // folder is the folder of ALYDASH_CREDENTIALS, which the worker and run.yml
 // both set. The laptop worker starts a carry for this as it does at a hold.
+//
+// ALYDAS-780, after the first real machine (2 December 2026). A correction
+// to "a headless session is over when its turn ends", which was measured on
+// claude 2.1.332. On 2.1.333 the turn ends and the process does not: it
+// stays alive while a command of its own runs in the background, and is then
+// given another turn. On a sandbox machine that kept the command waiting on
+// a session at a hold for ever, so `sandbox` now ends a session whose turn
+// is over at a hold (lib/sandbox.mjs turnOverAtHold). Nothing else here was
+// changed for it: the laptop worker and `carry` wait on the process as before.
 
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -140,6 +149,9 @@ import {
   GIT_TOKEN_PATH,
   GIT_TOKEN_TRIES,
   HELPER_SAYS,
+  HOLD_END_GRACE_MS,
+  HOLD_LOOK_MS,
+  HOLD_SETTLE_MS,
   cloneFailed,
   gitTokenRetryMs,
   PAUSING_PATH,
@@ -166,6 +178,7 @@ import {
   withoutTokens,
   setupLimitMs,
   setupTimedOut,
+  turnOverAtHold,
   shutdownCommand,
   stateOf,
 } from './lib/sandbox.mjs';
@@ -493,7 +506,17 @@ function foreground(command, args, { cwd, env, until = null }) {
 // hold is waited at again by whoever runs carry next (a sandbox machine,
 // which stops itself and is started on the answer). And the answer says how
 // carry ended (`ended`), which its callers before this did not read.
-export async function carry({ worktree, session, until = null, env = process.env, outcome = null, leaveOpen = false, holdFor = null }) {
+//
+// ALYDAS-780, after the first real machine (2 December 2026), round 2. With
+// `runResumed`, a resumed session is run by the caller and not by carry:
+// it is called with Claude Code's arguments for the resume (`resumeArgs`)
+// and `{ cwd, env }`, and answers once that session's process is gone. A
+// sandbox machine passes one that ends a resumed session whose turn is over
+// at its next hold and whose process stays (claude 2.1.333), so the loop
+// below comes round to that hold and waits at it. Without it, carry runs
+// `claude` in the foreground and waits for it to exit, as it always did:
+// the laptop worker and the job on GitHub Actions pass none.
+export async function carry({ worktree, session, until = null, env = process.env, outcome = null, leaveOpen = false, holdFor = null, runResumed = null }) {
   const lines = [];
   // F6 of the fix pass after Gate 8. A resume is said as it happens, before
   // the session runs, and is not kept among the lines carry ends with: main
@@ -501,6 +524,7 @@ export async function carry({ worktree, session, until = null, env = process.env
   const say = (line) => process.stdout.write(`${line}\n`);
   const holdEnv = { ...env, CLAUDE_CODE_SESSION_ID: session };
   const dataDir = dataDirOf(env);
+  const resumed = (args) => (runResumed === null ? foreground('claude', args, { cwd: worktree, env }) : runResumed(args, { cwd: worktree, env }));
   let last = null;
   const ends = async (ended, line, reply = null, prUrl = null) => {
     if (dataDir !== null && leaveOpen) {
@@ -563,7 +587,7 @@ export async function carry({ worktree, session, until = null, env = process.env
       const next = carriedOn(record);
       writePrivateJson(lastFileOf(dataDir, session), next);
       say(`The session ended with a command of its own still running; resuming session ${session} (carry-on ${next.tries} of ${CARRY_ON_TRIES}).`);
-      await foreground('claude', resumeArgs(carryOnPrompt(record), session), { cwd: worktree, env });
+      await resumed(resumeArgs(carryOnPrompt(record), session));
       continue;
     }
     if (heldKey(held) === last) {
@@ -594,7 +618,7 @@ export async function carry({ worktree, session, until = null, env = process.env
     // on once the session has been resumed past it.
     const before = dataDir === null ? null : endRecordOf(dataDir, session);
     if (before !== null) writePrivateJson(lastFileOf(dataDir, session), { ...before, used: true });
-    await foreground('claude', resumeArgs(prompt, session), { cwd: worktree, env });
+    await resumed(resumeArgs(prompt, session));
   }
 }
 
@@ -1678,6 +1702,67 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
     return await shutDown('the start failed');
   };
 
+  // ALYDAS-780, after the first real machine (2 December 2026). A session
+  // on claude 2.1.333 does not exit when its turn ends at a hold: its
+  // process lives for as long as the background `hold` it ran, which is
+  // until a person answers, so the wait on its exit never ended and the
+  // machine never began its own wait. While a session's process (`child`,
+  // in a process group of its own, `exited` the promise of its exit) is
+  // alive, this looks for it at a hold with its turn over (lib/sandbox.mjs
+  // turnOverAtHold, which says how that is read), seen so for
+  // HOLD_SETTLE_MS, and then ends its process group, the `hold` with it:
+  // SIGTERM, and SIGKILL when that has not ended it in HOLD_END_GRACE_MS.
+  // Answers, once the process is gone, whether the machine ended it.
+  // Round 2: one function, for the session the machine launched and for
+  // each one carry resumes (`runResumed` below), which stays the same way
+  // at its next hold.
+  const endedAtItsHold = async (child, exited) => {
+    let gone = false;
+    const left = exited.then(() => {
+      gone = true;
+    });
+    let since = null;
+    while (!gone) {
+      const held = heldPhase(ledgersIn(state.worktree));
+      const turnOver = turnOverAtHold({ held, record: endRecordOf(dataDir, state.session), state: readJson(join(dataDir, 'sessions', `${state.session}.json`)), session: state.session });
+      if (!turnOver) since = null;
+      else if (since === null) since = Date.now();
+      else if (Date.now() - since >= HOLD_SETTLE_MS) {
+        say(`Phase ${held.n} waits on the desk and the session's turn is over, but its process has not ended, so the machine ends it and waits at the hold itself.`);
+        for (const signal of ['SIGTERM', 'SIGKILL']) {
+          try {
+            process.kill(-child.pid, signal);
+          } catch {}
+          await Promise.race([left, sleep(HOLD_END_GRACE_MS)]);
+          if (gone) break;
+        }
+        await left;
+        return true;
+      }
+      await Promise.race([left, sleep(HOLD_LOOK_MS)]);
+    }
+    return false;
+  };
+  // Round 2. How carry runs a session it resumes on this machine: as carry
+  // runs it (`claude`, its output on the command's own), but in a process
+  // group of its own, so that it can be ended at its next hold with the
+  // `hold` it left running, and watched as the launched session is. What it
+  // left running goes with it when it ends by itself too, as it does for
+  // the launched session. Answers as carry's own `foreground` does.
+  const runResumed = async (args, { cwd, env: resumedEnv }) => {
+    const child = spawn('claude', args, { cwd, env: resumedEnv, detached: true, stdio: ['ignore', 'inherit', 'inherit'] });
+    const exited = new Promise((resolve) => {
+      child.once('error', () => resolve(null));
+      child.once('exit', (code) => resolve(code));
+    });
+    if (Number.isInteger(child.pid)) await endedAtItsHold(child, exited);
+    const code = await exited;
+    try {
+      if (Number.isInteger(child.pid)) process.kill(-child.pid, 'SIGTERM');
+    } catch {}
+    return { code, cut: false };
+  };
+
   let fileText = null;
   let unread = false;
   try {
@@ -1868,9 +1953,15 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
         else await sleep(500);
       }
     })();
+    // ALYDAS-780, after the first real machine (2 December 2026). And it is
+    // ended when its turn is over at a hold and its process stays
+    // (`endedAtItsHold`, above). Everything after its exit runs as it does
+    // for a session that ended at a hold by itself.
+    const atHold = endedAtItsHold(child, exited);
     const code = await exited;
     over = true;
     await handedOn;
+    const endedAtHold = await atHold;
     // What the session left running goes with it, as it does when a job's step ends.
     try {
       process.kill(-child.pid, 'SIGTERM');
@@ -1884,7 +1975,11 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
     const hookFile = (suffix) => join(dataDir, 'sessions', `${state.session}${suffix}`);
     const reported = ['.json', '.last.json', '.end.json'].some((suffix) => existsSync(hookFile(suffix)));
     const turned = existsSync(hookFile('.last.json')) || existsSync(hookFile('.end.json')) || readJson(hookFile('.json'))?.ended === true;
-    if (!reported || (code !== 0 && !turned)) return await failSession(code);
+    // ALYDAS-780, after the first real machine (2 December 2026). A session
+    // the machine ended at its hold finished its turn, whatever its exit
+    // code says of the signal and whatever its SessionEnd hook has taken
+    // away since: it is not a failed start.
+    if (!endedAtHold && (!reported || (code !== 0 && !turned))) return await failSession(code);
   } else {
     say(
       decision.act === 'resume'
@@ -1906,7 +2001,7 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
   // job on GitHub Actions: carried on now, held at a question, or over. A run
   // filed as over already is only wrapped up.
   if (state.ended !== 'done' && state.ended !== 'failed') {
-    const carried = await carry({ worktree: state.worktree, session: state.session, env: sessionEnv, leaveOpen: true, holdFor: selfStopMs(env) });
+    const carried = await carry({ worktree: state.worktree, session: state.session, env: sessionEnv, leaveOpen: true, holdFor: selfStopMs(env), runResumed });
     for (const line of carried.lines) say(line);
     if (afterCarry(carried.ended) === 'pause') {
       const held = heldPhase(ledgersIn(state.worktree));

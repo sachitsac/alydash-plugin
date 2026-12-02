@@ -70,6 +70,15 @@ export function bootDecision(given: { pickup: Pickup; state: StateRead; hold: Ho
 
 export function selfStopMs(env: Env): number;
 export function afterCarry(ended: string): 'pause' | 'finish';
+export function turnOverAtHold(given: {
+  held: object | null | undefined;
+  record: { session?: unknown; [key: string]: unknown } | null | undefined;
+  state: { sessionId?: unknown; idle?: unknown; [key: string]: unknown } | null | undefined;
+  session: string;
+}): boolean;
+export const HOLD_LOOK_MS: number;
+export const HOLD_SETTLE_MS: number;
+export const HOLD_END_GRACE_MS: number;
 export function sandboxEnv(
   base: Env,
   given: { credentials: string; start: { id: string; item: string; budgetUsd: number | null }; desk: string; shims: string },

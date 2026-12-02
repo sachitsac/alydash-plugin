@@ -11,6 +11,8 @@
 //   a hold        once the session has ended at a pipeline hold, wait
 //                 SELF_STOP_MS for the answer. Answered: the same session
 //                 carries on. Not answered: say so to the desk and shut down.
+//                 (A session whose turn is over at a hold and whose process
+//                 has not exited is ended by the command: `turnOverAtHold`.)
 //   a later boot  nothing is cloned, set up or claimed: the state on disk
 //                 says which session to carry on, and the desk is asked
 //                 whether its hold was answered.
@@ -248,6 +250,59 @@ export function setupTimedOut(ms) {
 export function afterCarry(ended) {
   return ended === 'paused' ? 'pause' : 'finish';
 }
+
+// ALYDAS-780, after the first real machine (2 December 2026). The machine
+// sat at a hold for 26 minutes and never stopped itself. Measured that day
+// with claude 2.1.333, the version machines install: a headless session
+// (`claude -p`) whose turn ended with a command still running in the
+// background does not exit. It stays alive for as long as the command runs
+// and is then given another turn. At a hold that command is the pipeline's
+// `hold`, which runs until a person answers, so the session's process never
+// ended, the command never got past waiting on it, and the wait of
+// SELF_STOP_MS never began. (lib/runner.mjs and lib/carry-on.mjs say a
+// headless session is over when its turn ends, measured on 2.1.332. On
+// 2.1.333 its turn ends and its process stays.)
+//
+// So while the session it launched is alive, the command looks for a session
+// that is at a hold with its turn over, and ends that session's process
+// group, the background `hold` with it. What follows is what followed a
+// session that ended at a hold by itself: carry waits at the hold.
+//
+// Whether the turn is over is read from what the session's own hook wrote,
+// and both of these must hold beside a phase held on the ledger:
+//
+//   - the end record of a Stop is there and is this session's
+//     (`sessions/<session>.last.json`): a turn of it has ended;
+//   - the session's state says idle (`sessions/<session>.json`): the hook
+//     sets it at a Stop and clears it at every prompt, wake and tool call
+//     (lib/session.mjs decide), so idle beside an end record says the last
+//     thing the session did was end a turn. An end record left by an earlier
+//     turn, with a new turn under way, reads as not idle.
+//
+// The record's time is not compared with the time the phase was blocked.
+// `hold` runs in the background and pushes the branch and asks the desk
+// before it blocks the phase, so the Stop of the turn that ran it can come
+// first, and a rule that wanted the Stop after the block would then never
+// end the session: the machine would sit as it did. The record's list of
+// running commands is not asked for either, since a Stop that listed none
+// beside a live session and a held phase is still a turn that is over.
+// Where the two disagree this rule ends the session, which costs a turn that
+// carry starts again with the answer, and never leaves a machine running.
+export function turnOverAtHold({ held, record, state, session }) {
+  if (held === null || held === undefined) return false;
+  if (typeof session !== 'string' || session === '') return false;
+  if (record === null || typeof record !== 'object' || record.session !== session) return false;
+  if (state === null || typeof state !== 'object' || state.sessionId !== session) return false;
+  return state.idle === true;
+}
+// How often the command looks, and how long the session must have been seen
+// that way before it is ended: a session that exits at its hold by itself
+// (claude before 2.1.333) is on its way out, its SessionEnd hook running,
+// and is not signalled in the middle of it.
+export const HOLD_LOOK_MS = 1_000;
+export const HOLD_SETTLE_MS = 3_000;
+// How long a session asked to end (SIGTERM) is given before it is killed.
+export const HOLD_END_GRACE_MS = 10_000;
 
 // The names a sandbox session is given beyond the laptop's list: the one
 // Claude Code signs in with, which the unit's environment holds.
