@@ -84,6 +84,19 @@
 // folder is the folder of ALYDASH_CREDENTIALS, which the worker and run.yml
 // both set. The laptop worker starts a carry for this as it does at a hold.
 //
+// ALYDAS-786, S4. On a job that holds a GitHub token from the desk's App
+// (lib/agent-token.mjs, which run.yml's token step says), carry asks for the
+// token afresh before each gh call and each resume, and wrap-up once at its
+// start, so a push or a pull request after a hold of more than an hour has a
+// live token; each token is masked on the job's log first, fetched or read
+// from the file, since the session's helper or gh may have fetched it where
+// no mask can be printed (Gate 8 fix, F1; lib/agent-token.mjs says the window
+// that leaves). With no desk token, or a desk that refuses (a person's Stop
+// answers 409), both use
+// GH_TOKEN, the workflow's own, as before. Wrap-up's closing beat carries the
+// last reply of the session's transcript when it can find and read it (prompts
+// on and the laptop told, as the hook's), and carry's give-up line over it.
+//
 // ALYDAS-780, after the first real machine (2 December 2026). A correction
 // to "a headless session is over when its turn ends", which was measured on
 // claude 2.1.332. On 2.1.333 the turn ends and the process does not: it
@@ -101,6 +114,7 @@ import { fileURLToPath } from 'node:url';
 import { CARRY_ON_TRIES, GAVE_UP, carriedOn, carryOnPrompt, carryOnReason, closingBeat } from './lib/carry-on.mjs';
 import { CREDENTIALS_FILE, ensurePrivateDir, isLive, pickCredential, pluginDataDir, readCredentials, saveCredential, sendsHeartbeat, writePrivateJson } from './lib/credentials.mjs';
 import { deskUrl, getJson, postJson } from './lib/desk.mjs';
+import { withAgentToken } from './lib/agent-token.mjs';
 import { repoOf } from './lib/repo.mjs';
 import {
   ACK_RETRY_MS,
@@ -137,8 +151,8 @@ import {
   worktreePath,
 } from './lib/runner.mjs';
 import { isAlive, pulseBody, startedOf } from './lib/watch.mjs';
-import { gitFacts } from './lib/outcome.mjs';
-import { AGENT, SENDS_VERSION, diedBeat, endedBeat, runName, runStartOf } from './lib/session.mjs';
+import { gitFacts, lastReplyText } from './lib/outcome.mjs';
+import { AGENT, SENDS_VERSION, diedBeat, endedBeat, replyLine, runName, runStartOf, sendsPrompt } from './lib/session.mjs';
 import { branchFor, gitAuthEnv, withoutSecrets, wrapUpPlan } from './lib/wrap-up.mjs';
 import {
   DONE_PATH,
@@ -152,6 +166,9 @@ import {
   HOLD_END_GRACE_MS,
   HOLD_LOOK_MS,
   HOLD_SETTLE_MS,
+  endsAtHoldSays,
+  holdLook,
+  holdOpenMs,
   cloneFailed,
   gitTokenRetryMs,
   PAUSING_PATH,
@@ -178,7 +195,10 @@ import {
   withoutTokens,
   setupLimitMs,
   setupTimedOut,
+  turnEnded,
   turnOverAtHold,
+  watchSays,
+  watchSaysMs,
   shutdownCommand,
   stateOf,
 } from './lib/sandbox.mjs';
@@ -524,7 +544,9 @@ export async function carry({ worktree, session, until = null, env = process.env
   const say = (line) => process.stdout.write(`${line}\n`);
   const holdEnv = { ...env, CLAUDE_CODE_SESSION_ID: session };
   const dataDir = dataDirOf(env);
-  const resumed = (args) => (runResumed === null ? foreground('claude', args, { cwd: worktree, env }) : runResumed(args, { cwd: worktree, env }));
+  // ALYDAS-786, merged with ALYDAS-780: the caller hands the env that holds
+  // the desk's token when there is one, and the job's own otherwise.
+  const resumed = (args, withEnv = env) => (runResumed === null ? foreground('claude', args, { cwd: worktree, env: withEnv }) : runResumed(args, { cwd: worktree, env: withEnv }));
   let last = null;
   const ends = async (ended, line, reply = null, prUrl = null) => {
     if (dataDir !== null && leaveOpen) {
@@ -576,7 +598,9 @@ export async function carry({ worktree, session, until = null, env = process.env
       // F8d: only a pull request that counts, on a branch that is the run's
       // (`sessionPullRequest`). With no start known, GitHub is not asked and
       // the session is resumed, as before the first fix pass.
-      const delivered = await sessionPullRequest(worktree, env, { dataDir, session, unknownStart: 'skip' });
+      // ALYDAS-786, S4. The desk's token, asked afresh, for gh and the resume.
+      const withToken = (await withAgentToken(env)).env;
+      const delivered = await sessionPullRequest(worktree, withToken, { dataDir, session, unknownStart: 'skip' });
       if (delivered.start.at === null && !lines.includes(CARRY_START_UNKNOWN)) lines.push(CARRY_START_UNKNOWN);
       if (delivered.unsaid === true && !lines.includes(FIELDS_MISSING)) lines.push(FIELDS_MISSING);
       if (delivered.pullRequest === true) {
@@ -587,7 +611,7 @@ export async function carry({ worktree, session, until = null, env = process.env
       const next = carriedOn(record);
       writePrivateJson(lastFileOf(dataDir, session), next);
       say(`The session ended with a command of its own still running; resuming session ${session} (carry-on ${next.tries} of ${CARRY_ON_TRIES}).`);
-      await resumed(resumeArgs(carryOnPrompt(record), session));
+      await resumed(resumeArgs(carryOnPrompt(record), session), withToken);
       continue;
     }
     if (heldKey(held) === last) {
@@ -613,12 +637,14 @@ export async function carry({ worktree, session, until = null, env = process.env
     }
     const prompt = answerPrompt(outcome, held.n, lastDecision(eventsOf(ledger.path), held.n));
     say(`Phase ${held.n} was answered on the desk; resuming session ${session}.`);
+    // ALYDAS-786, S4. After a hold of any length, a token with its hour ahead of it.
+    const resumeEnv = (await withAgentToken(env)).env;
     // ALYDAS-752, S2. The end record there is of the turn that ended at this
     // hold (the hold's own command was what it left running): it is not acted
     // on once the session has been resumed past it.
     const before = dataDir === null ? null : endRecordOf(dataDir, session);
     if (before !== null) writePrivateJson(lastFileOf(dataDir, session), { ...before, used: true });
-    await resumed(resumeArgs(prompt, session));
+    await resumed(resumeArgs(prompt, session), resumeEnv);
   }
 }
 
@@ -660,8 +686,12 @@ function ran(command, args, { cwd, env, timeout = 60_000 }) {
 //      carries the give-up line when carry gave up.
 //
 // The last line printed is the verdict, and the code is the job's.
-export async function wrapUp({ worktree, session = '', env = process.env }) {
+export async function wrapUp({ worktree, session = '', env: given = process.env }) {
   const lines = [];
+  // ALYDAS-786, S4. The desk's token when the job holds one and the desk still
+  // answers (masked first, fetched or kept); else GH_TOKEN, the workflow's. One
+  // fetch serves the step: git reads its header once per command.
+  const env = (await withAgentToken(given)).env;
   const token = String(env.GH_TOKEN ?? '').trim();
   const local = async (args) => {
     const said = await git(worktree, args, 30_000);
@@ -713,6 +743,7 @@ export async function wrapUp({ worktree, session = '', env = process.env }) {
     // kept, or on the end record.
     stopped: (state?.sessionId === session && state.stopped === true) || (named && endRecordOf(dataDir, session)?.stopped === true),
     gaveUpReply: named ? gaveUpReplyOf(dataDir, session) : null,
+    lastReply: named ? transcriptReplyOf(dataDir, session, env) : null,
   };
   // F1. Each branch with commits origin lacks, HEAD's first, under its own
   // name, never forced; then GitHub is asked about every branch the run has
@@ -763,6 +794,38 @@ export async function wrapUp({ worktree, session = '', env = process.env }) {
     }
   }
   return { code: plan.code, lines: [...lines, plan.line] };
+}
+
+// ALYDAS-786, S4 (786 c3, a second way). The session's last reply, read off
+// its transcript once the session is over, cut as a Stop's is (replyLine), or
+// null: prompts off, the laptop not told what is sent (the hook's own gate),
+// or no transcript found or read. Claude Code keeps a session's transcript at
+// <config dir>/projects/<the folder's name>/<session>.jsonl, the config dir
+// CLAUDE_CONFIG_DIR or ~/.claude; the folder's name is not worked out here but
+// looked for, the session's id being its own.
+export function transcriptReplyOf(dataDir, session, env = process.env) {
+  if (!sendsPrompt(env) || !SESSION_ID.test(session)) return null;
+  if (!(Number(readJson(join(dataDir, 'told.json'))?.sends) >= SENDS_VERSION)) return null;
+  const home = String(env.HOME ?? '').trim();
+  const config = String(env.CLAUDE_CONFIG_DIR ?? '').trim() || (home === '' ? '' : join(home, '.claude'));
+  if (config === '' || !isAbsolute(config)) return null;
+  const projects = join(config, 'projects');
+  let folders;
+  try {
+    folders = readdirSync(projects);
+  } catch {
+    return null;
+  }
+  for (const folder of folders) {
+    const file = join(projects, folder, `${session}.jsonl`);
+    if (!existsSync(file)) continue;
+    try {
+      return replyLine(lastReplyText(file));
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 // F1 of the fix pass after Gate 8. The run's branches, as the job's last step
@@ -1716,19 +1779,44 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
   // Round 2: one function, for the session the machine launched and for
   // each one carry resumes (`runResumed` below), which stays the same way
   // at its next hold.
+  //
+  // After the second real machine (3 December 2026), when the turn did not
+  // end for 21 minutes after the question. A session still in a turn is
+  // ended the same way once its question has been seen open on the desk for
+  // HOLD_OPEN_MS (lib/sandbox.mjs holdLook, which says what "open" is and
+  // where the time is counted from), and the line printed says which of the
+  // two it was. And every WATCH_SAYS_MS the machine prints what it sees of
+  // the session (lib/sandbox.mjs watchSays), with a phase held and with
+  // none: the seconds since the session's last hook are read off the time
+  // its state file was last written, which the hook does at every event.
   const endedAtItsHold = async (child, exited) => {
     let gone = false;
     const left = exited.then(() => {
       gone = true;
     });
-    let since = null;
+    const times = { settleMs: HOLD_SETTLE_MS, openMs: holdOpenMs(env) };
+    const saysEvery = watchSaysMs(env);
+    let said = Date.now();
+    let seen = null;
     while (!gone) {
-      const held = heldPhase(ledgersIn(state.worktree));
-      const turnOver = turnOverAtHold({ held, record: endRecordOf(dataDir, state.session), state: readJson(join(dataDir, 'sessions', `${state.session}.json`)), session: state.session });
-      if (!turnOver) since = null;
-      else if (since === null) since = Date.now();
-      else if (Date.now() - since >= HOLD_SETTLE_MS) {
-        say(`Phase ${held.n} waits on the desk and the session's turn is over, but its process has not ended, so the machine ends it and waits at the hold itself.`);
+      const ledgers = ledgersIn(state.worktree);
+      const held = heldPhase(ledgers);
+      const phase = held === null ? null : (ledgers.find((one) => one.run?.slug === held.slug)?.run?.phases?.find((one) => one?.n === held.n) ?? null);
+      const ask = typeof phase?.hold?.ask === 'string' ? phase.hold.ask : '';
+      const stateFile = join(dataDir, 'sessions', `${state.session}.json`);
+      const turn = { record: endRecordOf(dataDir, state.session), state: readJson(stateFile), session: state.session };
+      const now = Date.now();
+      if (now - said >= saysEvery) {
+        said = now;
+        let hookAgoS = null;
+        try {
+          hookAgoS = Math.max(0, (now - statSync(stateFile).mtimeMs) / 1000);
+        } catch {}
+        say(watchSays({ held, asked: ask !== '', turnEnded: turnEnded(turn), hookAgoS }));
+      }
+      seen = holdLook(seen, { held, ask, turnOver: turnOverAtHold({ held, ...turn }), now }, times);
+      if (seen.end !== null) {
+        say(endsAtHoldSays(seen.end, { n: held.n, openMs: times.openMs }));
         for (const signal of ['SIGTERM', 'SIGKILL']) {
           try {
             process.kill(-child.pid, signal);

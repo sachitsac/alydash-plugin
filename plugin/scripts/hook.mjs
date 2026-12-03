@@ -81,6 +81,14 @@
 // the laptop worker never does): no ended beat, and the state and the end
 // record kept, whatever the record says, a person's stop included. That step
 // pushes first and then closes the run, so the closing beat says pushed.
+//
+// ALYDAS-786, S4. On a job that holds a GitHub token from the desk's App
+// (run.yml's token step set ALYDASH_AGENT_TOKEN_FROM_DESK=1), SessionStart
+// first takes the token claude-code-action wrote into origin's address back
+// out (lib/agent-token.mjs plainOrigin), so the session's git asks the
+// credential helper run.yml configured, which keeps the token fresh past the
+// hour. The action configures git before it starts Claude Code, so this runs
+// after it. With no desk token nothing is touched.
 
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -101,6 +109,7 @@ import {
 } from './lib/credentials.mjs';
 import { connectionOf, deskUrl, postJson, probeConnection } from './lib/desk.mjs';
 import { repoOf } from './lib/repo.mjs';
+import { holdsDeskToken, plainOrigin } from './lib/agent-token.mjs';
 import { endRecord, leavesOpen, leftForWrapUp } from './lib/carry-on.mjs';
 import { heldPhase } from './lib/runner.mjs';
 import { notSetUp, notSetUpNotice } from './lib/setup-state.mjs';
@@ -114,6 +123,7 @@ import {
   decide,
   endedBeat,
   itemRetry,
+  replyLine,
   runStartOf,
   sendsPrompt,
   switchedOffSentence,
@@ -134,7 +144,7 @@ import {
   withActivity,
   writeFacts,
 } from './lib/builders.mjs';
-import { gitFacts, lastReplyText } from './lib/outcome.mjs';
+import { gitFacts, lastReplyText, replyFingerprint, stopReplyText, transcriptHolds } from './lib/outcome.mjs';
 import { readUsage } from './lib/usage.mjs';
 import {
   WATCH_TICK_MS,
@@ -215,25 +225,38 @@ function git(cwd, args, { empty = false } = {}) {
 // (ALYDASH_SEND_PROMPT on, and the laptop told what is sent), the git facts
 // only once the laptop is told (the switch holds back text alone), each read in its
 // own try: a transcript that cannot be read costs the reply and nothing else.
-async function outcomeOf(event, input, cwd, env, told, start) {
+//
+// ALYDAS-786, Gate 7. `fromInput` is whether a Stop's reply came from its
+// input, for the fingerprint the hook keeps of it (`stopReplyFingerprint`).
+// At SessionEnd, with such a fingerprint kept (`fingerprint`), the
+// transcript's last reply is read only when the transcript holds that line
+// (lib/outcome.mjs transcriptHolds); a transcript still behind it gives no
+// reply, so the desk keeps the Stop's.
+async function outcomeOf(event, input, cwd, env, told, start, fingerprint = null) {
   if (event !== 'Stop' && event !== 'SessionEnd') return {};
   let lastReply = null;
+  let fromInput = false;
   if (sendsPrompt(env) && told) {
     try {
-      lastReply = lastReplyText(input.transcript_path);
+      // ALYDAS-786, S2. On Stop, the input's own final message first: the
+      // transcript may not hold it yet.
+      const given = event === 'Stop' ? stopReplyText(input) : null;
+      fromInput = given !== null;
+      const caughtUp = event !== 'SessionEnd' || fingerprint === null || transcriptHolds(input.transcript_path, fingerprint, replyLine);
+      lastReply = given ?? (caughtUp ? lastReplyText(input.transcript_path) : null);
     } catch (error) {
       say(`could not read the session's last reply: ${error instanceof Error ? error.message : 'unknown error'}`);
     }
   }
   // Gate 8 (W6). Nor are the git facts read before the laptop is told of them.
-  if (!told) return { lastReply, git: null };
+  if (!told) return { lastReply, fromInput, git: null };
   let facts = null;
   try {
     facts = await gitFacts(cwd, (dir, args) => git(dir, args, { empty: true }), start);
   } catch (error) {
     say(`could not read the session's commit: ${error instanceof Error ? error.message : 'unknown error'}`);
   }
-  return { lastReply, git: facts };
+  return { lastReply, fromInput, git: facts };
 }
 
 // The branch. `symbolic-ref` first, because `rev-parse --abbrev-ref HEAD`
@@ -551,6 +574,11 @@ async function hook(env) {
   const input = JSON.parse(readFileSync(0, 'utf8'));
   const event = input?.hook_event_name;
   if (!EVENTS.has(event)) return;
+  // ALYDAS-786, S4. Before anything else, whatever the plugin's connection.
+  if (event === 'SessionStart' && holdsDeskToken(env)) {
+    const at = typeof input.cwd === 'string' && input.cwd !== '' ? input.cwd : process.cwd();
+    if ((await plainOrigin(at)) === null) say("could not take the action's token out of origin's address");
+  }
   const dataDir = (env.CLAUDE_PLUGIN_DATA ?? '').trim();
   if (dataDir === '') return;
   const hasCredentials = existsSync(join(dataDir, CREDENTIALS_FILE));
@@ -716,8 +744,9 @@ async function hook(env) {
     startOrigin: typeof mine?.startOrigin === 'string' ? mine.startOrigin : null,
     since: Number.isFinite(mine?.startedAt) ? mine.startedAt : null,
   };
-  const [outcome, branch, head, originHead] = await Promise.all([
-    outcomeOf(event, input, cwd, env, told, start),
+  const fingerprint = typeof mine?.stopReplyFingerprint === 'string' ? mine.stopReplyFingerprint : null;
+  const [{ fromInput = false, ...outcome }, branch, head, originHead] = await Promise.all([
+    outcomeOf(event, input, cwd, env, told, start, fingerprint),
     branchOf(cwd),
     event === 'SessionStart' ? git(cwd, ['rev-parse', 'HEAD']) : Promise.resolve(null),
     event === 'SessionStart' ? git(cwd, ['rev-parse', '--verify', '-q', 'refs/remotes/origin/HEAD']) : Promise.resolve(null),
@@ -735,6 +764,16 @@ async function hook(env) {
   if (state === null) {
     print(null, notices);
     return;
+  }
+  // ALYDAS-786, Gate 7. A Stop whose reply came from its input keeps the
+  // fingerprint of the line it sent (`state.reply`, as `decide` cut it),
+  // which SessionEnd reads the transcript against; a later Stop replaces it,
+  // and one whose reply came from the transcript, or that sent none, clears
+  // it.
+  if (event === 'Stop') {
+    const kept = fromInput ? replyFingerprint(state.reply) : null;
+    if (kept === null) delete state.stopReplyFingerprint;
+    else state.stopReplyFingerprint = kept;
   }
   // ALYDAS-674, S5. A SessionStart that starts a new run (`startup`, or a
   // stopped run resumed) starts it with no builders: what the session's

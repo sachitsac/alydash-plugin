@@ -79,6 +79,27 @@ export function turnOverAtHold(given: {
 export const HOLD_LOOK_MS: number;
 export const HOLD_SETTLE_MS: number;
 export const HOLD_END_GRACE_MS: number;
+export function turnEnded(given: {
+  record: { session?: unknown; [key: string]: unknown } | null | undefined;
+  state: { sessionId?: unknown; idle?: unknown; [key: string]: unknown } | null | undefined;
+  session: string;
+}): boolean;
+export const HOLD_OPEN_MS: number;
+export const HOLD_OPEN_KNOB: string;
+export function holdOpenMs(env: Env): number;
+export type HeldAt = { slug: string; n: number; attempt: number; [key: string]: unknown };
+export type HoldEnd = 'turn-over' | 'question-open';
+export type HoldSeen = { turnOverSince: number | null; open: { key: string; since: number } | null; end: HoldEnd | null };
+export function holdLook(
+  before: Pick<HoldSeen, 'turnOverSince' | 'open'> | null | undefined,
+  look: { held: HeldAt | null | undefined; ask: string | null | undefined; turnOver: boolean; now: number },
+  times?: { settleMs?: number; openMs?: number },
+): HoldSeen;
+export function endsAtHoldSays(end: HoldEnd, given: { n: number; openMs?: number }): string;
+export const WATCH_SAYS_MS: number;
+export const WATCH_SAYS_KNOB: string;
+export function watchSaysMs(env: Env): number;
+export function watchSays(given: { held: HeldAt | null | undefined; asked: boolean; turnEnded: boolean; hookAgoS: number | null }): string;
 export function sandboxEnv(
   base: Env,
   given: { credentials: string; start: { id: string; item: string; budgetUsd: number | null }; desk: string; shims: string },

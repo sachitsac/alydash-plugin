@@ -16,6 +16,8 @@ export type WrapUpFacts = {
   stopped: boolean;
   // The line carry gave up with, or null.
   gaveUpReply: string | null;
+  // ALYDAS-786, S4. The session's last reply off its transcript, cut, or null.
+  lastReply?: string | null;
   // Each other branch of the run (F1): commits origin lacks pushed from `from` under `branch`.
   also?: ReadonlyArray<WrapUpBranch>;
   // Said on the second asking, once a push was tried and refused: true for HEAD's branch, or the refused branches.

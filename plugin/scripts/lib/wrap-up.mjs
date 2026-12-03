@@ -108,9 +108,14 @@ export function wrapUpPlan(facts) {
             ? [0, failed ? `${NOT_KNOWN}.` : `${NOT_KNOWN}, so the job is not failed for it.`]
             : [1, 'This run ended with no pull request.'];
   const close = facts.held !== true;
-  // The run's last reply on the closing beat: the line carry gave up with,
-  // and otherwise none, so the run keeps what its session last said.
-  const reply = close && typeof facts.gaveUpReply === 'string' && facts.gaveUpReply !== '' ? facts.gaveUpReply : null;
+  // The run's last reply on the closing beat: the line carry gave up with;
+  // else (ALYDAS-786, S4) the session's last reply as its transcript ends,
+  // read once the session is over, so a Stop beat that was lost is made good;
+  // and otherwise none, so the run keeps what its session last said. The
+  // give-up line wins: it is what became of the run, which the session's last
+  // words, said before carry gave up on it, are not.
+  const given = (value) => (typeof value === 'string' && value !== '' ? value : null);
+  const reply = close ? (given(facts.gaveUpReply) ?? given(facts.lastReply)) : null;
   return { branch, push, pushes, close, reply, code: failed ? 1 : code, line: `${how} ${what}` };
 }
 

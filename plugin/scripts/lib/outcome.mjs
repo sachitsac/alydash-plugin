@@ -4,6 +4,12 @@
 //   lastReplyText(transcriptPath)  the text of the last assistant message that
 //                                  has text, off the transcript's tail; the
 //                                  cut to one line is session.mjs replyLine's
+//   stopReplyText(input)           (ALYDAS-786) a Stop input's own final
+//                                  message, read before the transcript
+//   replyFingerprint(line), transcriptHolds(transcriptPath, fingerprint, cut)
+//                                  (ALYDAS-786, Gate 7) whether the
+//                                  transcript has caught up with the line a
+//                                  Stop sent from its input
 //   gitFacts(cwd, run, { startHead, startOrigin, since })
 //                                  the commit, how many commits the branch has
 //                                  that origin's default branch does not,
@@ -15,6 +21,7 @@
 // the laptop last saw of origin, never a fetch. A transcript that cannot be
 // read gives null and costs nothing else.
 
+import { createHash } from 'node:crypto';
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 
 // The most of a transcript's tail read for the reply. The last reply is near
@@ -113,6 +120,53 @@ export function lastReplyText(transcriptPath) {
     found.texts.unshift(...one.texts);
   }
   return found === null ? null : found.texts.join('\n\n');
+}
+
+// ALYDAS-786, S2. The final message a Stop hook's input carries
+// (`last_assistant_message`), or null when it is not a string or holds
+// nothing but white space. Claude Code runs the Stop hook before that message
+// is in the transcript, so on Stop this is the reply and the transcript is
+// read only when it is null. Cut by session.mjs replyLine, as the
+// transcript's is. SessionEnd's input carries no such field.
+export function stopReplyText(input) {
+  const text = input?.last_assistant_message;
+  return typeof text === 'string' && /\S/u.test(text) ? text : null;
+}
+
+// ALYDAS-786, Gate 7. Seen on a local desk: the Stop sent its input's final
+// message, and the SessionEnd after it, the transcript still ending at an
+// earlier sentence, sent that sentence over it. So a Stop whose reply came
+// from its input keeps this fingerprint of the line it sent (the SHA-256 of
+// the line, in hex, so no other copy of the text is written), and SessionEnd
+// sends the transcript's last reply only when `transcriptHolds` it. Null for
+// no line.
+export function replyFingerprint(line) {
+  return typeof line === 'string' && line !== '' ? createHash('sha256').update(line, 'utf8').digest('hex') : null;
+}
+
+// Whether an assistant message with text in the transcript's tail, cut by
+// `cut` (session.mjs replyLine, as the Stop's line was), has the fingerprint:
+// the transcript is then at or past the Stop's reply, and its last reply is
+// that message or a later one. One message written over several lines (the
+// same id, one after another) is read whole, as lastReplyText reads it. False
+// when it cannot be shown: no fingerprint, or a transcript that cannot be
+// read.
+export function transcriptHolds(transcriptPath, fingerprint, cut) {
+  if (typeof fingerprint !== 'string' || typeof transcriptPath !== 'string' || transcriptPath === '') return false;
+  const lines = tailLines(transcriptPath);
+  if (lines === null) return false;
+  const matches = (message) => message !== null && message.texts.length > 0 && replyFingerprint(cut(message.texts.join('\n\n'))) === fingerprint;
+  let message = null;
+  for (const text of lines) {
+    const one = assistantText(text);
+    if (one !== null && message !== null && one.id !== null && one.id === message.id) {
+      message.texts.push(...one.texts);
+      continue;
+    }
+    if (matches(message)) return true;
+    message = one === null ? null : { id: one.id, texts: [...one.texts] };
+  }
+  return matches(message);
 }
 
 // One fact, in its own try: null when the runner fails or throws.

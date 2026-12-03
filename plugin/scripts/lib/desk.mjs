@@ -87,7 +87,10 @@ export function deskUrl(env = process.env) {
 // reads a refusal the same way as a success. A desk that cannot be reached,
 // answers too late or redirects is a thrown Error whose message is safe to
 // print. So is an address deskRefusal turns away, which is refused before
-// anything is sent.
+// anything is sent. ALYDAS-786, Gate 8 fix (F3): the two that mean no answer
+// came (the desk could not be reached, or did not answer in time) carry
+// `unanswered: true`, so a caller can tell them from a desk that answered.
+const unanswered = (message) => Object.assign(new Error(message), { unanswered: true });
 async function send(url, method, headers, body, timeoutMs) {
   const refusal = await deskRefusal(url);
   if (refusal !== null) throw new Error(refusal);
@@ -114,8 +117,8 @@ async function send(url, method, headers, body, timeoutMs) {
       });
     } catch (error) {
       const name = error instanceof Error ? error.name : '';
-      if (name === 'TimeoutError' || name === 'AbortError') throw new Error(deadline);
-      throw new Error(unreachable);
+      if (name === 'TimeoutError' || name === 'AbortError') throw unanswered(deadline);
+      throw unanswered(unreachable);
     }
     if (response.status >= 300 && response.status < 400) {
       await response.body?.cancel();
@@ -153,7 +156,7 @@ function sendToThisMachine(parsed, method, headers, body, timeoutMs) {
   const unreachable = `could not reach the desk at ${parsed.origin}`;
   const signal = AbortSignal.timeout(timeoutMs);
   return new Promise((resolve, reject) => {
-    const fail = () => reject(new Error(signal.aborted ? deadline : unreachable));
+    const fail = () => reject(unanswered(signal.aborted ? deadline : unreachable));
     const request = http.request(
       {
         host: parsed.hostname === '[::1]' ? '::1' : '127.0.0.1',

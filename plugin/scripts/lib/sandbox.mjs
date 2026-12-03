@@ -12,7 +12,9 @@
 //                 SELF_STOP_MS for the answer. Answered: the same session
 //                 carries on. Not answered: say so to the desk and shut down.
 //                 (A session whose turn is over at a hold and whose process
-//                 has not exited is ended by the command: `turnOverAtHold`.)
+//                 has not exited is ended by the command: `turnOverAtHold`.
+//                 So is one still in a turn once the hold's question has
+//                 been open for HOLD_OPEN_MS: `holdLook`.)
 //   a later boot  nothing is cloned, set up or claimed: the state on disk
 //                 says which session to carry on, and the desk is asked
 //                 whether its hold was answered.
@@ -290,6 +292,11 @@ export function afterCarry(ended) {
 // carry starts again with the answer, and never leaves a machine running.
 export function turnOverAtHold({ held, record, state, session }) {
   if (held === null || held === undefined) return false;
+  return turnEnded({ record, state, session });
+}
+// The two of them that are the session's own, with nothing asked of a hold:
+// what the machine says of the session it watches (`watchSays`).
+export function turnEnded({ record, state, session }) {
   if (typeof session !== 'string' || session === '') return false;
   if (record === null || typeof record !== 'object' || record.session !== session) return false;
   if (state === null || typeof state !== 'object' || state.sessionId !== session) return false;
@@ -303,6 +310,90 @@ export const HOLD_LOOK_MS = 1_000;
 export const HOLD_SETTLE_MS = 3_000;
 // How long a session asked to end (SIGTERM) is given before it is killed.
 export const HOLD_END_GRACE_MS = 10_000;
+
+// ALYDAS-780, after the second real machine (3 December 2026). The rule
+// above ended the session and the machine stopped five minutes later, as
+// designed, but 26 minutes after the question and not six: the question
+// reached the desk at 12:48 UTC and the session's turn did not end until
+// 13:09 (best guess: it waited on `hold` in the foreground through two
+// ten-minute command timeouts). So the machine no longer waits for the turn
+// to end. A question that has been open for HOLD_OPEN_MS ends the session
+// whatever the session is doing, and the machine waits at the hold itself.
+//
+// "Open" is a phase held on the ledger with its Ask recorded on it
+// (`hold.ask`), and not the held phase alone. Read in pipeline.py's
+// cmd_hold on 3 December 2026: `hold` blocks the phase first (the ledger is
+// saved blocked), then pushes the branch when it had not pushed already,
+// beats, and only then asks the desk, waiting out a desk that answers 429;
+// the Ask's id is written on the ledger once the desk has taken it. So a
+// phase can read as held for as long as that takes with no question on the
+// desk and the branch not pushed, and a count from the held phase could end
+// a session before anyone had anything to answer. The Ask's id on the ledger
+// says both happened.
+//
+// The time is counted from the look that first saw that question, by the
+// machine's own clock. The ledger does hold a time (the phase's `ended`, the
+// instant it was blocked), and it is not used: it is the block and not the
+// question, which can come much later, and a `hold` run again on a phase
+// that is blocked already stamps nothing, so that time can be as old as the
+// first hold was. A hold that is answered, a phase no longer held, or
+// another question (the next attempt's) is no longer that question: the
+// count starts again from nothing, and nothing is ended.
+export const HOLD_OPEN_MS = 60_000;
+// A suite shortens the time with this. Only `runner.mjs sandbox` reads it.
+export const HOLD_OPEN_KNOB = 'ALYDASH_SANDBOX_HOLD_OPEN_MS';
+export const holdOpenMs = (env) => positive(env, HOLD_OPEN_KNOB, HOLD_OPEN_MS);
+
+// One look of the watcher, as a rule: `before` is what the look before it
+// answered (null at the first), `held` is lib/runner.mjs heldPhase's, `ask`
+// the Ask's id on that phase's hold or nothing, `turnOver` is
+// `turnOverAtHold`'s, `now` the clock. Answers what to hand the next look
+// (since when the turn has been seen over, and which question has been seen
+// open since when) and `end`: null, or why the session is ended now.
+//
+//   turn-over      the fast path, as it was: the turn seen over at a held
+//                  phase for `settleMs`.
+//   question-open  the same question seen open for `openMs`, the session
+//                  still in a turn.
+//
+// Both at one look is said as the turn being over.
+export function holdLook(before, { held, ask, turnOver, now }, { settleMs = HOLD_SETTLE_MS, openMs = HOLD_OPEN_MS } = {}) {
+  const isHeld = held !== null && held !== undefined;
+  const key = isHeld && typeof ask === 'string' && ask !== '' ? `${held.slug}:${held.n}:${held.attempt}:${ask}` : null;
+  const turnOverSince = isHeld && turnOver === true ? (before?.turnOverSince ?? now) : null;
+  const open = key === null ? null : before?.open?.key === key ? before.open : { key, since: now };
+  const end = turnOverSince !== null && now - turnOverSince >= settleMs ? 'turn-over' : open !== null && now - open.since >= openMs ? 'question-open' : null;
+  return { turnOverSince, open, end };
+}
+// What the machine prints as it ends a session at a hold: which of the two it was.
+export function endsAtHoldSays(end, { n, openMs = HOLD_OPEN_MS }) {
+  if (end === 'question-open') {
+    return `Phase ${n} waits on the desk and its question has been open for ${Math.round(openMs / 1000)} seconds while the session was still busy, so the machine ends the session and waits at the hold itself.`;
+  }
+  return `Phase ${n} waits on the desk and the session's turn is over, but its process has not ended, so the machine ends it and waits at the hold itself.`;
+}
+
+// ALYDAS-780, after the second real machine (3 December 2026). Nobody could
+// say what the machine saw in those 21 minutes: its console is the only view
+// inside one. So while a session runs the machine prints one line every
+// WATCH_SAYS_MS, with a phase held and with none. The line is fixed words
+// and whole numbers: a phase is its number, never the run's name, and
+// nothing of a prompt, a tool's input, a token or a ledger's words is in it.
+export const WATCH_SAYS_MS = 60_000;
+// A suite shortens the minute with this. Only `runner.mjs sandbox` reads it.
+export const WATCH_SAYS_KNOB = 'ALYDASH_SANDBOX_WATCH_SAYS_MS';
+export const watchSaysMs = (env) => positive(env, WATCH_SAYS_KNOB, WATCH_SAYS_MS);
+// `held` is heldPhase's, `asked` whether its Ask is on the ledger,
+// `turnEnded` is `turnEnded`'s, and `hookAgoS` the seconds since the
+// session's hook last wrote its state (null when it has written none).
+export function watchSays({ held, asked, turnEnded: ended, hookAgoS }) {
+  const question = asked === true ? 'its question is on the desk' : 'its question is not on the desk yet';
+  const attempt = Number.isInteger(held?.attempt) ? `attempt ${held.attempt}, ` : '';
+  const phase =
+    held === null || held === undefined ? 'no phase is held' : Number.isInteger(held.n) ? `phase ${held.n} is held (${attempt}${question})` : `a phase is held (${question})`;
+  const hook = Number.isFinite(hookAgoS) && hookAgoS >= 0 ? `its last hook event was ${Math.round(hookAgoS)} seconds ago` : 'it has run no hook yet';
+  return `Watching the session: ${phase}, its turn has ${ended === true ? 'ended' : 'not ended'}, and ${hook}.`;
+}
 
 // The names a sandbox session is given beyond the laptop's list: the one
 // Claude Code signs in with, which the unit's environment holds.

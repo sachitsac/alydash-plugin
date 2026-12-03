@@ -6,6 +6,9 @@ export type GitRun = (cwd: string, args: string[]) => Promise<string | null>;
 export const REPLY_READ_MAX_BYTES: number;
 export const AHEAD_MAX: number;
 export function lastReplyText(transcriptPath: unknown): string | null;
+export function stopReplyText(input: unknown): string | null;
+export function replyFingerprint(line: unknown): string | null;
+export function transcriptHolds(transcriptPath: unknown, fingerprint: unknown, cut: (text: string) => string | null): boolean;
 export function gitFacts(
   cwd: string,
   run: GitRun,
