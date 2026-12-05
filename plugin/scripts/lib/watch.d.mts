@@ -33,11 +33,13 @@ export function watchStep(input: {
   lastPulseAt: number | null;
   alive?: (pid: number) => boolean;
 }): 'exit' | 'pulse' | 'wait';
-export function pulseBody(state: Pick<SessionState, 'run'> & Partial<SessionState>, builders?: readonly PluginBuilder[] | null): {
+export function pulseBody(state: Pick<SessionState, 'run'> & Partial<SessionState>, builders?: readonly PluginBuilder[] | null, the?: { told?: boolean }): {
   run: string;
   agent: string;
   statusLine: string;
   pulse: true;
+  tool?: string;
+  toolSince?: string | null;
   builders?: PluginBuilder[];
 };
 export function pulseEnds(reply: { status: number; json: unknown } | null | undefined): boolean;

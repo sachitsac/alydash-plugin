@@ -82,6 +82,12 @@
 // record kept, whatever the record says, a person's stop included. That step
 // pushes first and then closes the run, so the closing beat says pushed.
 //
+// ALYDAS-807. PreToolUse is heard too: the start of a tool. lib/session.mjs
+// keeps the tool's name and the instant in the state and sends nothing, so
+// no message is taken at the start of a long command. The watcher's next
+// pulse says the two off the state, once the laptop is told SENDS_VERSION 5.
+// Nothing else of a tool is read here: not its input.
+//
 // ALYDAS-786, S4. On a job that holds a GitHub token from the desk's App
 // (run.yml's token step set ALYDASH_AGENT_TOKEN_FROM_DESK=1), SessionStart
 // first takes the token claude-code-action wrote into origin's address back
@@ -107,7 +113,8 @@ import {
   sendsHeartbeat,
   writePrivateJson,
 } from './lib/credentials.mjs';
-import { connectionOf, deskUrl, postJson, probeConnection } from './lib/desk.mjs';
+import { DESK_TIMEOUT_MS, connectionOf, deskUrl, postJson, probeConnection } from './lib/desk.mjs';
+import { REPLY_PATH, heldSecrets, repliedFile, turnReplies } from './lib/reply.mjs';
 import { repoOf } from './lib/repo.mjs';
 import { holdsDeskToken, plainOrigin } from './lib/agent-token.mjs';
 import { endRecord, leavesOpen, leftForWrapUp } from './lib/carry-on.mjs';
@@ -125,6 +132,8 @@ import {
   itemRetry,
   replyLine,
   runStartOf,
+  toolEnded,
+  toolSinceOf,
   sendsPrompt,
   switchedOffSentence,
   toldNow,
@@ -167,6 +176,8 @@ const SAME_SESSION = new Set(['compact', 'clear']);
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
 // ALYDAS-265. Where a laptop keeps that it was told what is sent.
 const TOLD_FILE = 'told.json';
+// ALYDAS-808. The command that answers a message, beside this file.
+const REPLY_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), 'reply.mjs');
 // How many repositories the laptop remembers having been told are not set up.
 const SETUP_TOLD_MAX = 50;
 
@@ -290,6 +301,28 @@ async function post(desk, token, body) {
   }
 }
 
+// Gate 8 of ALYDAS-806 (2026-12-03, machine S1). A Stop's replies, one
+// after another, inside one limit for all of them: each had 3 s of its own,
+// so a desk slow to take replies cost a turn with four messages 12 s. Once
+// the limit is spent the rest are not sent.
+const TURN_REPLIES_MS = DESK_TIMEOUT_MS;
+async function sendTurnReplies(desk, token, bodies) {
+  const until = Date.now() + TURN_REPLIES_MS;
+  for (const [index, body] of bodies.entries()) {
+    const left = until - Date.now();
+    if (left <= 0) {
+      const rest = bodies.length - index;
+      say(`the desk was slow to take replies, so the turn's last words were not sent for ${rest} more message${rest === 1 ? '' : 's'}`);
+      return;
+    }
+    try {
+      await postJson(`${desk}${REPLY_PATH}`, body, { token, timeoutMs: left });
+    } catch (error) {
+      say(`could not send the turn's last words as a reply: ${error instanceof Error ? error.message : 'unknown error'}`);
+    }
+  }
+}
+
 function reportRefusal(answer) {
   if (!answer || (answer.status >= 200 && answer.status < 300)) return;
   const reason = typeof answer.json?.error === 'string' ? answer.json.error : 'no reason given';
@@ -390,7 +423,10 @@ async function watch(watchFile, nonce, subagents = null) {
       const { entry } = liveCredential(job.dataDir, job.repo, job.desk);
       // ALYDAS-379, S2. A desk without runs has no run to keep alive.
       if (!entry || !sendsHeartbeat(entry)) break;
-      if (pulseEnds(await post(entry.desk, entry.token, pulseBody(state, watchedBuilders(job, subagents))))) break;
+      // ALYDAS-807. And the tool the session is running and since when, once
+      // the laptop is told it sends them, read as the builders' told is.
+      const told = toldNow(readJson(join(job.dataDir, TOLD_FILE)));
+      if (pulseEnds(await post(entry.desk, entry.token, pulseBody(state, watchedBuilders(job, subagents), { told })))) break;
       lastPulseAt = Date.now();
     }
     await new Promise((resolve) => setTimeout(resolve, WATCH_TICK_MS));
@@ -567,7 +603,8 @@ async function flush(flushFile, subagents) {
   if (!builders) return;
   const { entry } = liveCredential(job.dataDir, job.repo, job.desk);
   if (!entry || !sendsHeartbeat(entry)) return;
-  reportRefusal(await post(entry.desk, entry.token, { ...pulseBody(state), builders }));
+  // Told, by the return above: the pulse says the session's tool too (ALYDAS-807).
+  reportRefusal(await post(entry.desk, entry.token, { ...pulseBody(state, null, { told: true }), builders }));
 }
 
 async function hook(env) {
@@ -710,10 +747,34 @@ async function hook(env) {
       ? recordBuilderStart(sessions, sessionId, input, Date.now())
       : recordBuilderFacts(event, input, { sessions, sessionId, describe });
     if (recorded) flushFor();
+    // ALYDAS-807, Gate 6 (2026-12-03). A tool that failed fires this and no
+    // PostToolUse, whatever the tool (hooks.json answers every tool's, where
+    // it answered the Agent tool's alone): its start is cleared in the
+    // state, as its start was kept, and the watcher's next pulse says so.
+    // Nothing is sent and no message is taken, and nothing of the failure
+    // but that it happened is read.
+    if (event === 'PostToolUseFailure') {
+      const kept = readJson(stateFile);
+      if (kept?.sessionId === sessionId && toolSinceOf(kept) !== null) writePrivateJson(stateFile, toolEnded(kept));
+    }
     print(null, notices);
     return;
   }
   if (event === 'PostToolUse' && recordBuilderFacts(event, input, { sessions, sessionId, describe })) flushFor();
+
+  // ALYDAS-807. The start of a tool: keep its name and the instant in the
+  // session's state and go. This runs before every tool, so it reads no
+  // usage and asks git nothing more, sends nothing and starts nothing; a
+  // session with no state yet gets one from its next event, as before.
+  if (event === 'PreToolUse') {
+    const kept = readJson(stateFile);
+    if (kept?.sessionId === sessionId) {
+      const { state: begun } = decide(event, { ...input, told }, kept, Date.now(), { ALYDASH_SEND_PROMPT: env.ALYDASH_SEND_PROMPT });
+      if (begun !== null) writePrivateJson(stateFile, begun);
+    }
+    print(null, notices);
+    return;
+  }
 
   const before = readJson(stateFile);
   // ALYDAS-752, S2. A session the runner is about to carry on does not end
@@ -838,7 +899,33 @@ async function hook(env) {
     if (reply?.status === 401 && switchedOffSentence(reply) === null) recordRevoke('revoked');
     else if (reply !== null && reply.status >= 200 && reply.status < 300) recordRevoke('live');
   }
-  const applied = applyReply(event, reply, state, { appName: entry.appName });
+  // ALYDAS-808. A message the desk hands this session is shown with the
+  // command that answers it, where a reply may be sent at all: the laptop
+  // told replies are sent, and prompt text on. And the Stop that ends a turn
+  // files the turn's last words as the answer to each message the session
+  // was shown since the last Stop and did not answer by the command. Before
+  // this Stop's own message is taken, so a message first shown here waits
+  // for the words of the turn that follows it. The desk keeps a turn's words
+  // only for a session of its own (never one driving a pipeline run), and
+  // its answer either way ends the matter: nothing is asked twice.
+  //
+  // Gate 8 of ALYDAS-806 (2026-12-03, machine S1). The replies are made here
+  // and sent below, after the directive is applied and the state and the end
+  // record are written: sent here, a desk slow to take them held all three
+  // back past the 10 s Claude Code gives a hook.
+  const mayReply = told && sendsPrompt(env);
+  let turnBodies = [];
+  if (event === 'Stop') {
+    const noted = repliedFile(sessions, sessionId);
+    if (mayReply && Array.isArray(state.asked) && state.asked.length > 0) {
+      const done = readJson(noted);
+      const replied = done?.run === state.run && Array.isArray(done.ids) ? done.ids : [];
+      turnBodies = turnReplies(state, outcome.lastReply ?? null, { token: entry.token, replied, secrets: heldSecrets(env) });
+    }
+    rmSync(noted, { force: true });
+    if (state.asked !== undefined) state = { ...state, asked: [] };
+  }
+  const applied = applyReply(event, reply, state, { appName: entry.appName, ...(mayReply ? { replyCommand: (id) => `node "${REPLY_SCRIPT}" ${id} "<your answer>"` } : {}) });
   state = applied.state;
   writePrivateJson(stateFile, state);
   if (applied.followUp === 'ended-beat') detach(endedBeat(state), false);
@@ -851,6 +938,16 @@ async function hook(env) {
     } catch (error) {
       say(`could not write the session's end record: ${error instanceof Error ? error.message : 'unknown error'}`);
     }
+  }
+
+  // Gate 8 of ALYDAS-806 (machine S1). The turn's replies, with one limit
+  // for all of them (`TURN_REPLIES_MS`), and none at all when the desk did
+  // not answer this Stop's own beat: it is not there to take them, and each
+  // would wait its own 3 s to find that out. Not asked again either way: a
+  // later turn's words are no answer to these messages.
+  if (turnBodies.length > 0) {
+    if (beat !== null && reply === null) say("the desk did not answer this turn's end, so the turn's last words were not sent as a reply");
+    else await sendTurnReplies(entry.desk, entry.token, turnBodies);
   }
 
   // Gate 8, D5: after the beat.

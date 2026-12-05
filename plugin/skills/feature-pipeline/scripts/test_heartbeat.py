@@ -556,8 +556,12 @@ class ScratchRunCase(unittest.TestCase):
         environment = dict(os.environ)
         # ALYDASH_CREDENTIALS too: a plugin session exports it, and a store
         # found through it would make a case with no token configured.
+        # Gate 8 of ALYDAS-806: and the three `reply` reads, so a suite run inside
+        # a session with the send switch off, or on a sandbox machine, is not
+        # one where no reply leaves or a held value is starred out of a case.
         for name in (URL_VARIABLE, TOKEN_VARIABLE, "ALYDASH_CREDENTIALS", WORK_ITEM_VARIABLE,
-                     "CLAUDE_CODE_SESSION_ID") + PROXY_VARIABLES + RUN_VARIABLES:
+                     "CLAUDE_CODE_SESSION_ID", "ALYDASH_SEND_PROMPT", "ALYDASH_RUNNER_ENV",
+                     "CLAUDE_CODE_OAUTH_TOKEN") + PROXY_VARIABLES + RUN_VARIABLES:
             environment.pop(name, None)
         environment.update(env or {})
         return subprocess.run(
@@ -1507,6 +1511,128 @@ class HeartbeatCase(ScratchRunCase):
             for c in ("\u009b", "\u202e", "\u202c", "\u200b", "\u2066", "\u2069"):
                 self.assertNotIn(c, line, repr(c))
             self.assertIn("ok", line)
+
+    # ---------- ALYDAS-808: a message is answered with `reply` ----------
+
+    def test_a_message_says_how_to_answer_it_by_its_id(self):
+        """Under the message, one line gives the command that answers it, naming the run and the message's id."""
+        self.init_scratch("--hold", "none")
+        reply = {"session": {"id": "s1"},
+                 "directive": {"kind": "message", "id": "m-7_a", "text": "Skip the browser suite",
+                               "sentAt": "2026-12-03T03:00:00.000Z"}}
+        with Listener(reply=reply) as desk:
+            env = {URL_VARIABLE: desk.url, TOKEN_VARIABLE: "t0k3n"}
+            out = self.run_pipeline("phase", "scratch", "3", "start", env=env)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            lines = [l for l in out.stdout.splitlines() if l.startswith("pipeline: to answer it")]
+            self.assertEqual(len(lines), 1, out.stdout)
+            self.assertIn(' reply scratch m-7_a "', lines[0])
+
+    def test_a_message_whose_id_is_not_an_id_gives_no_command(self):
+        """An id from the desk goes into a command line a shell will run: one that is not plain is not printed."""
+        self.init_scratch("--hold", "none")
+        for bad in (None, "", "m1; rm -rf ~", "$(id)", "a" * 101):
+            reply = {"session": {"id": "s1"}, "directive": {"kind": "message", "id": bad, "text": "Hello"}}
+            with self.subTest(repr(bad)), Listener(reply=reply) as desk:
+                env = {URL_VARIABLE: desk.url, TOKEN_VARIABLE: "t0k3n"}
+                out = self.run_pipeline("log", "scratch", "a line", env=env)
+                self.assertIn("message from the desk: Hello", out.stdout)
+                self.assertNotIn("to answer it", out.stdout)
+
+    def test_reply_files_the_answer_under_the_message(self):
+        """`reply` posts the run's name, the message's id and the text, with the bearer, and nothing else."""
+        self.init_scratch("--hold", "none")
+        with Listener(routes={("POST", "/api/sessions/reply"): (201, {"filed": True})}) as desk:
+            env = {URL_VARIABLE: desk.url, TOKEN_VARIABLE: "t0k3n"}
+            out = self.run_pipeline("reply", "scratch", "m1", "Understood, skipping it.", env=env)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            sent = [r for r in desk.requests if r["path"] == "/api/sessions/reply"]
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0]["method"], "POST")
+            self.assertEqual(sent[0]["headers"]["authorization"], "bearer t0k3n")
+            self.assertEqual(json.loads(sent[0]["raw"]),
+                             {"run": "scratch", "message": "m1", "text": "Understood, skipping it."})
+            self.assertIn("pipeline: replied", out.stdout)
+
+    def test_reply_cuts_to_2000_and_takes_tokens_out_first(self):
+        """The text is scrubbed of token shapes and of this run's own token, then cut, before it leaves."""
+        self.init_scratch("--hold", "none")
+        with Listener(routes={("POST", "/api/sessions/reply"): (201, {"filed": True})}) as desk:
+            env = {URL_VARIABLE: desk.url, TOKEN_VARIABLE: "t0k3n-of-this-run"}
+            text = ("pushed with ghp_" + "A" * 36 + " and github_pat_" + "B" * 30 + " and sk-ant-" + "c" * 40
+                    + " and t0k3n-of-this-run and https://user:hunter2@example.com/x " + "z" * 3000)
+            out = self.run_pipeline("reply", "scratch", "m1", text, env=env)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            body = json.loads([r for r in desk.requests if r["path"] == "/api/sessions/reply"][0]["raw"])
+            self.assertEqual(len(body["text"]), 2000)
+            for secret in ("ghp_" + "A" * 36, "github_pat_" + "B" * 30, "sk-ant-" + "c" * 40,
+                           "t0k3n-of-this-run", "hunter2"):
+                self.assertNotIn(secret, body["text"])
+            self.assertTrue(body["text"].startswith("pushed with "))
+
+    def test_reply_says_what_the_desk_said_and_fails(self):
+        """A refusal is said in the desk's own sentence where it gave one, exit 2, and never the token."""
+        self.init_scratch("--hold", "none")
+        for status, error, says in ((409, "That message already has a reply, which stands.", "already has a reply"),
+                                    (404, "That message is not here.", "is not here"),
+                                    (400, None, "400"), (500, None, "500")):
+            routes = {("POST", "/api/sessions/reply"): (status, {"error": error} if error else {})}
+            with self.subTest(status), Listener(routes=routes) as desk:
+                env = {URL_VARIABLE: desk.url, TOKEN_VARIABLE: "t0k3n"}
+                out = self.run_pipeline("reply", "scratch", "m1", "An answer", env=env)
+                self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+                self.assertIn(says, out.stderr)
+                self.assertNotIn("t0k3n", out.stdout + out.stderr)
+                self.assertNotIn("pipeline: replied", out.stdout)
+
+    def test_reply_sends_nothing_it_should_not(self):
+        """No desk: exit 4, nothing sent. An id that is not an id, or no text: exit 2 before any request."""
+        self.init_scratch("--hold", "none")
+        out = self.run_pipeline("reply", "scratch", "m1", "An answer")
+        self.assertEqual(out.returncode, 4, out.stdout + out.stderr)
+        with Listener(routes={("POST", "/api/sessions/reply"): (201, {"filed": True})}) as desk:
+            env = {URL_VARIABLE: desk.url, TOKEN_VARIABLE: "t0k3n"}
+            for message, text in (("m1; id", "An answer"), ("m1", "   "), ("", "An answer")):
+                with self.subTest(message=message, text=text):
+                    out = self.run_pipeline("reply", "scratch", message, text, env=env)
+                    self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+            self.assertEqual([r for r in desk.requests if r["path"] == "/api/sessions/reply"], [])
+
+    def test_reply_is_scrubbed_by_the_plugins_shapes_and_of_what_the_machine_holds(self):
+        """Gate 8 of ALYDAS-806 (security S4). What leaves has the plugin's shapes out of it (test_scrub.py holds
+        the list to its rows), and what the session's machine holds out by value, whatever its shape."""
+        self.init_scratch("--hold", "none")
+        sign_in, other = "plain-sign-in-value-with-no-shape-0123", "another plain held value 4567"
+        with Listener(routes={("POST", "/api/sessions/reply"): (201, {"filed": True})}) as desk:
+            env = {URL_VARIABLE: desk.url, TOKEN_VARIABLE: "t0k3n-of-this-run", "CLAUDE_CODE_OAUTH_TOKEN": sign_in,
+                   "ALYDASH_RUNNER_ENV": "MY_SERVICE_PASSWORD,NODE_ENV", "MY_SERVICE_PASSWORD": other, "NODE_ENV": "production"}
+            text = ("signed in with " + sign_in + " and " + other + " in production, key sk_live_" + "A1b2" * 8
+                    + ", \u001b[31mghp_" + "A1b2" * 9 + "\u001b[0m, {\"password\": \"two words\"} and DB_PASSWORD=Tr0ub4&dor3xyzzy")
+            out = self.run_pipeline("reply", "scratch", "m1", text, env=env)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            body = json.loads([r for r in desk.requests if r["path"] == "/api/sessions/reply"][0]["raw"])
+            self.assertEqual(body["text"], "signed in with *** and *** in production, key ***, ***, "
+                                           "{\"password\": \"***\"} and DB_PASSWORD=***")
+
+    def test_reply_sends_nothing_with_the_send_switch_off(self):
+        """Gate 8 of ALYDAS-806 (machine S2). ALYDASH_SEND_PROMPT off holds back reply text, this command's too:
+        exit 2 with a sentence, and no request. Any other value, or none, sends."""
+        self.init_scratch("--hold", "none")
+        with Listener(routes={("POST", "/api/sessions/reply"): (201, {"filed": True})}) as desk:
+            for off in ("0", "false", "OFF", " no "):
+                with self.subTest(off=off):
+                    env = {URL_VARIABLE: desk.url, TOKEN_VARIABLE: "t0k3n", "ALYDASH_SEND_PROMPT": off}
+                    out = self.run_pipeline("reply", "scratch", "m1", "An answer", env=env)
+                    self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+                    self.assertIn("pipeline: ALYDASH_SEND_PROMPT is off, so no reply text is sent", out.stderr)
+                    self.assertNotIn("pipeline: replied", out.stdout)
+            self.assertEqual([r for r in desk.requests if r["path"] == "/api/sessions/reply"], [])
+            for on in ("1", "yes", ""):
+                with self.subTest(on=on):
+                    env = {URL_VARIABLE: desk.url, TOKEN_VARIABLE: "t0k3n", "ALYDASH_SEND_PROMPT": on}
+                    out = self.run_pipeline("reply", "scratch", "m1", "An answer", env=env)
+                    self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertEqual(len([r for r in desk.requests if r["path"] == "/api/sessions/reply"]), 3)
 
     def test_continue_and_an_old_desk_with_no_directive_change_nothing(self):
         """`continue`, no directive at all, an unknown kind and a body that is not JSON all leave the run alone."""

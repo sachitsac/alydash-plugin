@@ -24,7 +24,7 @@
 
 import { execFile } from 'node:child_process';
 import { basename } from 'node:path';
-import { AGENT, statusLine } from './session.mjs';
+import { AGENT, statusLine, toolSinceOf } from './session.mjs';
 
 export const WATCH_TICK_MS = 5_000;
 // One pulse a minute. tests/plugin/watch.test.ts pins this against core's
@@ -125,13 +125,21 @@ export function watchStep({ job, nonce, state, now, lastPulseAt, alive = isAlive
 // its transcript's last change, so the desk reads Quiet per builder. The key
 // is left out when there are none, so a pulse with no builders is the pulse
 // it was. Still no `answers` and no `heard`: the builders take no message.
-export function pulseBody(state, builders = null) {
+//
+// ALYDAS-807. And, once the laptop is told (`told`), the tool the session is
+// running and since when, as the hooks keep them in the state: how the desk
+// hears of a start no hook could send, and of one cleared with no beat.
+export function pulseBody(state, builders = null, { told = false } = {}) {
   const body = {
     run: state.run,
     agent: AGENT,
     statusLine: state.last?.statusLine ?? statusLine(null, Boolean(state.idle)),
     pulse: true,
   };
+  if (told === true) {
+    body.tool = typeof state.tool === 'string' ? state.tool : '';
+    body.toolSince = toolSinceOf(state);
+  }
   if (Array.isArray(builders) && builders.length > 0) body.builders = builders;
   return body;
 }

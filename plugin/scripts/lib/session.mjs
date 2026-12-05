@@ -16,6 +16,7 @@
 // |                  |                                  | it says the switch is off, else the reconnect notice   |
 // | UserPromptSubmit | 30 s since the last beat         | message -> additionalContext; stop -> continue:false   |
 // | PostToolUse      | 30 s since the last beat         | the same                                               |
+// | PreToolUse       | never: it sends nothing          | none: nothing is sent, so nothing is answered          |
 // | Stop             | 30 s since the last beat, or at  | message -> decision:block; stop -> systemMessage       |
 // |                  | once if the last beat was not idle |                                                      |
 // | SessionEnd       | always, ended: true              | nothing printed; a message is queued, then dropped     |
@@ -82,6 +83,25 @@
 // ended one sends a blank prompt, and the Stop and the ended beat a blank
 // reply, so a run resumed with prompts off clears what the desk showed.
 
+// ALYDAS-807. And when the tool it is running began (`toolSince`), once the
+// laptop has been told SENDS_VERSION 5. A PreToolUse keeps the tool's name
+// and the instant in the state; a PostToolUse, and every other event that
+// reaches `decide`, clears the instant, since a tool that fails, is refused
+// or is interrupted fires no PostToolUse (measured on Claude Code 2.1.333:
+// a failed Bash fired PostToolUseFailure alone). Gate 6: a failure clears
+// it too, at once (`toolEnded`), without reaching `decide`. Every beat but
+// the ended one says the instant, null for none running.
+//
+// A PreToolUse itself sends nothing, so it takes no message and no stop: a
+// message taken there would be held until the tool ended, and `continue:
+// false` printed there does not keep the tool from running (both measured).
+// The desk hears of the start from the watcher's next pulse, at most 60 s
+// on, which says the tool and its start off the state (lib/watch.mjs
+// `pulseBody`); the instant it says is the real one. Sending at the start
+// was tried and measured, 3 December 2026: a pulse in the turn back to
+// working's allowance sent 301 times in an hour of 20 s turns, and one sent
+// only into a 30 s silence 253, against the limit's 241. So it is not sent.
+
 import { BUILDER_DESCRIPTION_MAX } from './builders.mjs';
 import { restartUsage, usageFigures } from './usage.mjs';
 
@@ -89,8 +109,10 @@ import { restartUsage, usageFigures } from './usage.mjs';
 // ALYDAS-674, S1. And SubagentStart: a subagent the session starts, kept as
 // a fact file and named on a pulse (`scripts/hook.mjs`), never a beat of its
 // own and never through `decide`. S2: and SubagentStop and PostToolUseFailure
-// (on Agent alone, by hooks.json's matcher), its end, the same way.
-export const HOOK_EVENTS = Object.freeze(['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop', 'SessionEnd', 'SubagentStart', 'SubagentStop', 'PostToolUseFailure']);
+// (an Agent call's), its end, the same way. Gate 6 of ALYDAS-807: every
+// tool's failure is heard, since it also ends the tool going on.
+// ALYDAS-807. And PreToolUse: the start of a tool, a pulse and never a beat.
+export const HOOK_EVENTS = Object.freeze(['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop', 'SessionEnd', 'SubagentStart', 'SubagentStop', 'PostToolUseFailure']);
 
 export const AGENT = 'claude-code';
 export const THROTTLE_MS = 30_000;
@@ -116,7 +138,7 @@ const OFF = new Set(['0', 'false', 'off', 'no']);
 // apps/desk/app/device/device-form.tsx; tests/plugin/connect.test.ts pins the
 // two together).
 export const WHAT_IS_SENT =
-  `A connected session sends the desk its branch, the first line of each prompt you type (up to ${PROMPT_LINE_MAX} characters), the opening of its last reply (up to ${REPLY_LINE_MAX} characters), the name of the tool it last used, its last commit, how many commits its branch has that the default branch on origin does not, and whether origin has that commit, and its token count and estimated cost, and the names of any models it could not price, and of each subagent it starts, its type, when it started and ended, and the one-line description it was given (up to ${BUILDER_DESCRIPTION_MAX} characters). It also says when prompt lines are not sent, and why. Nothing else you type, and nothing else a tool reads or writes, is sent. Set ALYDASH_SEND_PROMPT=0 to send no prompt, reply or subagent description text.`;
+  `A connected session sends the desk its branch, the first line of each prompt you type (up to ${PROMPT_LINE_MAX} characters), the opening of its last reply (up to ${REPLY_LINE_MAX} characters), its answer to each message you send it from the desk, or its last reply that turn where it gives none (up to 2,000 characters), the name of the tool it last used and when the tool it is running began, its last commit, how many commits its branch has that the default branch on origin does not, and whether origin has that commit, and its token count and estimated cost, and the names of any models it could not price, and of each subagent it starts, its type, when it started and ended, and the one-line description it was given (up to ${BUILDER_DESCRIPTION_MAX} characters). It also says when prompt lines are not sent, and why. Nothing else you type, and nothing else a tool reads or writes, is sent. Set ALYDASH_SEND_PROMPT=0 to send no prompt, reply or subagent description text.`;
 // Said once on a laptop, by the first hook that can show a person a line,
 // since a laptop connected before this version never saw the connect step
 // say it. Until it has been said, no prompt line is sent.
@@ -126,8 +148,12 @@ export const SENDS_NOTICE = `alydash now shows more of a session on its run page
 // 2 for ALYDAS-515's reply opening and git facts; 3 for ALYDAS-674's
 // subagents (P3), which no beat names until the laptop is told; 4 for
 // ALYDAS-695's names of the models a session could not price (P3), which no
-// beat names until the laptop is told.
-export const SENDS_VERSION = 4;
+// beat names until the laptop is told; 5 for ALYDAS-807's start of the tool
+// a session is running (Ask 04b00219, 3 December 2026), which no beat or
+// pulse says until the laptop is told. ALYDAS-808's answer to a message from
+// the desk was approved by the same Ask and joins the same sentence, so the
+// version stays 5: a laptop told 5 before it is not told again.
+export const SENDS_VERSION = 5;
 // Whether a laptop's `told.json` says it has been told SENDS_VERSION: the
 // one comparison hook.mjs makes, so a test reads it as the hook does
 // (ALYDAS-696, Gate 6). A laptop told 3 is not told.
@@ -143,6 +169,15 @@ export const STOP_REASON = 'Stopped from the desk.';
 export const CAP_NOTICE =
   'The desk is already showing twenty sessions from this laptop, so this one will not appear on Now.';
 export const MESSAGE_PREFIX = 'A message from the desk: ';
+// ALYDAS-808. Under a message, how the session answers it: the command the
+// hook names (reply.mjs with the message's id), and what happens without it.
+export const replyHow = (command) =>
+  `To answer it, run: ${command} (up to 2,000 characters). The desk shows your answer under the message. Without it, the last thing you say this turn is sent as the answer, unless this session is driving a pipeline run.`;
+// A message's id as the desk writes one (lib/reply.mjs MESSAGE_ID, which
+// imports this file's neighbours; said again here so this stays pure).
+const MESSAGE_ID = /^[A-Za-z0-9_-]{1,100}$/;
+// How many shown messages a session remembers as not yet answered.
+const ASKED_MAX = 5;
 export const ANSWER_PREFIX = 'An answer from the desk. You asked: ';
 // HEARD_MAX and HEARD_ID in packages/modules/runs/src/heartbeat-body.ts;
 // tests/plugin/session.test.ts pins both to runs'.
@@ -403,6 +438,8 @@ function freshState(sessionId, now) {
     prompts: [],
     reply: null,
     tool: '',
+    // ALYDAS-807. When the tool going on began (ms), null when none is.
+    toolSince: null,
     usage: null,
     held: false,
     // ALYDAS-524. The commit HEAD was at when the run's session started.
@@ -485,6 +522,8 @@ function withDoing(body, state, ended, facts = {}) {
     const prompts = sends && Array.isArray(state.prompts) ? state.prompts.filter((one) => wellFormed(one?.line)).slice(-PROMPTS_SENT) : [];
     if (prompts.length > 0) body.prompts = prompts.map((one) => ({ at: one.at, line: one.line }));
     if (facts.promptsOff === 'off' || facts.promptsOff === 'notTold') body.promptsOff = facts.promptsOff;
+    // ALYDAS-807. When the tool going on began, null for none, once told.
+    if (facts.told === true) body.toolSince = toolSinceOf(state);
   }
   const figures = usageFigures(state.usage);
   if (figures !== null && facts.told === true && Array.isArray(figures.unpriced) && figures.unpriced.length > 0) {
@@ -499,6 +538,18 @@ function withDoing(body, state, ended, facts = {}) {
     }
   }
   return body;
+}
+
+// ALYDAS-807, Gate 6 (2026-12-03). The state once the tool going on has
+// failed (hook.mjs, on PostToolUseFailure): no tool is going on, and nothing
+// else of the state moves, so no throttle, turn or message is touched.
+export function toolEnded(state) {
+  return state === null || state === undefined ? state : { ...state, toolSince: null };
+}
+
+// ALYDAS-807. The state's tool start as a body says it: an instant, or null.
+export function toolSinceOf(state) {
+  return Number.isFinite(state?.toolSince) && state.toolSince > 0 ? new Date(state.toolSince).toISOString() : null;
 }
 
 function bodyBefore(state, branch, idle, link, ended) {
@@ -628,11 +679,25 @@ export function decide(event, input, state, now, env = {}) {
     // ALYDAS-515. A new turn's reply is not written yet.
     next.reply = null;
     next.tool = '';
+    // ALYDAS-808, Gate 6 (2026-12-03). Nor is anything an earlier turn was
+    // asked still asked: a turn a person interrupted had no Stop to answer
+    // it or clear it, and this turn's last words are about something else.
+    // A message this prompt's own beat brings is shown, and asked, after.
+    if (next.asked !== undefined) next.asked = [];
+  } else if (event === 'PreToolUse') {
+    // ALYDAS-807. The tool going on, and since when. A name that is not one
+    // is never kept, and the tool began all the same.
+    next.tool = toolName(input) ?? '';
+    next.toolSince = now;
   } else if (event === 'PostToolUse') {
     next.tool = toolName(input) ?? next.tool ?? '';
   } else if (event === 'Stop' || event === 'SessionStart') {
     next.tool = '';
   }
+  // ALYDAS-807. Any event but a tool's start means no tool is going on: its
+  // own PostToolUse, or, for a tool that failed and fired none, whatever
+  // came next.
+  if (event !== 'PreToolUse') next.toolSince = null;
   // ALYDAS-515, S1. The opening of the last reply, read by hook.mjs on Stop
   // and SessionEnd (`lastReply`), kept as it will be sent and only where the
   // prompt line may be.
@@ -663,6 +728,10 @@ export function decide(event, input, state, now, env = {}) {
   // Stopped from the desk, or turned away by the run cap: this session sends
   // nothing more.
   if (next.stopped || next.capped) return { beat: null, state: next };
+
+  // ALYDAS-807. A tool's start sends nothing: the state holds it for the
+  // watcher's next pulse (measured; see the head of this file).
+  if (event === 'PreToolUse') return { beat: null, state: next };
 
   // ALYDAS-262. An Ask this session just raised is named to the desk at once,
   // whatever the throttle, so it is the session's before anybody answers it.
@@ -736,6 +805,7 @@ export function decide(event, input, state, now, env = {}) {
   delete next.last.idle;
   delete next.last.prompt;
   delete next.last.tool;
+  delete next.last.toolSince;
   // ALYDAS-696, S1. Said on every beat from the state, and never by the
   // ended beat that follows a stop.
   delete next.last.prompts;
@@ -797,8 +867,17 @@ const ok = (reply) => reply !== null && reply !== undefined && reply.status >= 2
 
 // `context` is what hook.mjs knows of the credential: `appName`, which the
 // runs lines name (ALYDAS-449).
+// ALYDAS-808. And `replyCommand`, which gives the command that answers a
+// message by its id, or is absent where no reply may be sent (a laptop not
+// told, or prompts off). A message is kept with its id (`pending` holds
+// `{ id, text }`; a line kept by an older version, or one with no usable
+// id, is its text alone). Shown, it has the command under it, and its id is
+// remembered in `asked` until the Stop that ends the turn (hook.mjs), or
+// the next prompt when the turn had no Stop (`decide`).
 export function applyReply(event, reply, state, context = {}) {
   if (state === null || state === undefined) return { output: null, state, followUp: null };
+  // ALYDAS-807. A PreToolUse sent nothing, so there is no answer to read.
+  if (event === 'PreToolUse') return { output: null, state, followUp: null };
   const next = { ...state, pending: [...(state.pending ?? [])], answers: [...(state.answers ?? [])] };
   const notices = [];
   let followUp = null;
@@ -882,7 +961,7 @@ export function applyReply(event, reply, state, context = {}) {
     if (event !== 'SessionEnd') followUp = 'ended-beat';
   } else if (directive?.kind === 'message' && typeof directive.text === 'string') {
     const text = cleanMessage(directive.text);
-    if (text !== null) next.pending.push(text);
+    if (text !== null) next.pending.push(typeof directive.id === 'string' && MESSAGE_ID.test(directive.id) ? { id: directive.id, text } : text);
   }
   // ALYDAS-262. The beat landed, so the desk has the Asks it named; and what
   // it answered with is queued, as a message is. The desk carries none beside
@@ -901,16 +980,30 @@ export function applyReply(event, reply, state, context = {}) {
     output.continue = false;
     output.stopReason = budget ?? STOP_REASON;
   } else if (next.pending.length + next.answers.length > 0 && !next.stopped) {
-    const text = [...next.pending.map((message) => `${MESSAGE_PREFIX}${message}`), ...next.answers].join('\n');
-    if (SHOWS_CONTEXT.has(event)) {
-      output.hookSpecificOutput = { hookEventName: event, additionalContext: text };
+    const command = typeof context.replyCommand === 'function' ? context.replyCommand : null;
+    const shown = [];
+    const lines = [];
+    for (const message of next.pending) {
+      const kept = typeof message === 'string' ? { id: null, text: message } : message;
+      lines.push(`${MESSAGE_PREFIX}${kept.text}`);
+      if (command !== null && kept.id !== null) {
+        lines.push(replyHow(command(kept.id)));
+        shown.push(kept.id);
+      }
+    }
+    const text = [...lines, ...next.answers].join('\n');
+    const said = () => {
       next.pending = [];
       next.answers = [];
+      if (shown.length > 0) next.asked = [...new Set([...(Array.isArray(state.asked) ? state.asked : []), ...shown])].slice(-ASKED_MAX);
+    };
+    if (SHOWS_CONTEXT.has(event)) {
+      output.hookSpecificOutput = { hookEventName: event, additionalContext: text };
+      said();
     } else if (event === 'Stop') {
       output.decision = 'block';
       output.reason = text;
-      next.pending = [];
-      next.answers = [];
+      said();
     }
     // SessionEnd: kept in state, which hook.mjs deletes once the ended beat is
     // sent, so the message is dropped and never reaches another session.

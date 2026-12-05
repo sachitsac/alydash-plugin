@@ -170,6 +170,12 @@ import {
   holdLook,
   holdOpenMs,
   cloneFailed,
+  BEGAN_FILE,
+  STEP_PATH,
+  stepBody,
+  stepTimeoutMs,
+  beganOf,
+  stepLine,
   gitTokenRetryMs,
   PAUSING_PATH,
   PICKED_UP,
@@ -1716,11 +1722,33 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
   const sessionReported = () =>
     Number.isFinite(readJson(join(dataDir, 'sessions', `${state.session}.json`))?.lastBeatAt) || existsSync(join(dataDir, 'sessions', `${state.session}.last.json`));
 
+  // ALYDAS-806. The machine says each step as it begins, and a step that
+  // failed with its last line. One try and a few seconds: what is said here
+  // never fails, holds up or decides the run, and a desk that did not take
+  // it is a line on the console.
+  let stepNow = null;
+  const stepWaits = stepTimeoutMs(env);
+  const step = async (name, { at = new Date(), failed = false, line = null } = {}) => {
+    if (!failed) stepNow = name;
+    const body = stepBody({ start: pickup.start.id, step: name, at, failed, line });
+    const answer = await postJson(`${pickup.desk}${STEP_PATH}`, body, { token: pickup.token, timeoutMs: stepWaits }).catch(() => null);
+    if (answer === null || answer.status < 200 || answer.status >= 300) {
+      say(`The desk was not told the machine ${failed ? 'failed at' : 'began'} ${name} (${answer === null ? 'it could not be reached' : `it answered ${answer.status}`}). The run goes on.`);
+    }
+  };
+  // The step going on failed: said before the done, which takes the token.
+  const stepFailed = async (said) => {
+    if (stepNow === null) return;
+    await step(stepNow, { failed: true, line: stepLine(said, [pickup.token, ...SANDBOX_SESSION_ENV.map((name) => base[name])]) });
+    stepNow = null;
+  };
+
   // The start is over without a session to say so: a run that ended with the
   // reason, then done, then the shutdown.
-  const fail = async (reason, session = null) => {
+  const fail = async (reason, session = null, said = reason) => {
     const why = withoutTokens(String(reason), pickup.token).slice(0, 280);
     say(why);
+    await stepFailed(said);
     const body = setupOpen() ? null : unlaunchedBeat(pickup.start.id, session ?? randomUUID());
     // The run the machine opened for the setup is the one that says why.
     if (setupOpen()) say(endedThere('The start has no session', 'the machine', await endSetup(why)));
@@ -1747,6 +1775,7 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
     for (const name of SANDBOX_SESSION_ENV) tail = withoutSecrets(tail, base[name]);
     const why = withoutTokens(sessionDied(code, withoutTokens(tail, pickup.token)), pickup.token).slice(0, 280);
     say(why);
+    await stepFailed(tail.trim() === '' ? why : tail);
     // The session's own run, when it opened one, is the one that says why:
     // the machine's is ended first, while that one is still open.
     if (setupOpen() && sessionReported()) await endSetup();
@@ -1951,10 +1980,17 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
   if (decision.act === 'first-boot' || decision.act === 'set-up') {
     const clone = join(String(env.HOME ?? ''), 'alydash-sandbox', pickup.repository.split('/')[1]);
     if (state === null) {
+      // First boot began before this command could say so: its own time.
+      let began = null;
+      try {
+        began = beganOf(readFileSync(String(env.ALYDASH_SANDBOX_BEGAN_FILE ?? BEGAN_FILE), 'utf8'));
+      } catch {}
+      await step('installing', { at: began ?? new Date() });
       write({ v: 1, start: pickup.start.id, repository: pickup.repository, clone, worktree: worktreePath(clone, pickup.start.id), session: randomUUID(), item: pickup.start.item, budgetUsd: pickup.start.budgetUsd, skill: pickup.skill, step: 'new' });
     }
     try {
       if (state.step === 'new') {
+        await step('cloning');
         // No token is in the address, an argument or a file: git asks the
         // helper, and no other helper of the machine's is asked or told.
         rmSync(state.clone, { recursive: true, force: true });
@@ -1965,7 +2001,7 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
         const scope = credentialScope(asked.ok ? asked.out : url) ?? credentialScope(url);
         const helper = `!"${process.execPath}" "${self}" git-credential ${scope}`;
         const cloned = await ran('git', ['-c', 'credential.helper=', '-c', `credential.${scope}.helper=${helper}`, 'clone', '--quiet', url, state.clone], { env: gitEnv, timeout: 30 * 60_000 });
-        if (!cloned.ok) return await fail(cloneFailed(cloned.err), state.session);
+        if (!cloned.ok) return await fail(cloneFailed(cloned.err), state.session, cloned.err);
         for (const [name, value] of [['credential.helper', ''], [`credential.${scope}.helper`, helper], ['user.name', GIT_IDENTITY.name], ['user.email', GIT_IDENTITY.email]]) {
           const set = await git(state.clone, ['config', '--local', name, value], 5_000);
           if (!set.ok) throw new Error("git would not take the clone's configuration.");
@@ -1974,6 +2010,7 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
         say(`Cloned ${pickup.repository}.`);
       }
       if (state.step === 'cloned') {
+        await step('setting-up');
         // A worktree a boot before this one began and did not finish.
         if (existsSync(state.worktree)) await clearWorktree(state.clone, state.worktree);
         await makeWorktree(state.clone, state.worktree);
@@ -2017,7 +2054,7 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
           if (late) return await fail(setupTimedOut(limit), state.session);
           if (code !== 0) {
             const whole = readFileSync(log, 'utf8');
-            return await fail(setupFailed(code, whole.slice(-4_000)), state.session);
+            return await fail(setupFailed(code, whole.slice(-4_000)), state.session, whole.slice(-4_000));
           }
         }
         write({ ...state, step: 'ready' });
@@ -2028,6 +2065,7 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
     // One session, for the one start. Filed as being launched before it is,
     // so a restart never launches a second.
     write({ ...state, step: 'launching' });
+    await step('session-started');
     const { child, exited, error } = await spawnSession({ prompt: pickup.start.prompt, session: state.session, worktree: state.worktree, env: sessionEnv, log: join(files.logs, 'session.log') });
     if (child === null) return await fail(`Claude Code could not be started on the machine: ${errorText(error)}`, state.session);
     write({ ...state, step: 'launched', pid: child.pid, started: await startedOf(child.pid) });
@@ -2069,6 +2107,9 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
     // away since: it is not a failed start.
     if (!endedAtHold && (!reported || (code !== 0 && !turned))) return await failSession(code);
   } else {
+    // ALYDAS-806. Started again with its hold answered: the same session is
+    // carried on, and that is a step of its own.
+    if (decision.act === 'resume') await step('session-resumed');
     say(
       decision.act === 'resume'
         ? `Started again, and the hold was answered on the desk: session ${state.session} carries on.`

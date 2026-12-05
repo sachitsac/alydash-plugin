@@ -30,6 +30,7 @@ import { REPLY_LINE_MAX, STATES_BUDGET } from './session.mjs';
 import { claudeEnv, startOf } from './runner.mjs';
 import { WRAP_UP_FOLLOWS } from './carry-on.mjs';
 import { withoutSecrets } from './wrap-up.mjs';
+import { withoutEscapes, withoutTokenShapes } from './scrub.mjs';
 
 // Design D1: a machine whose run waits on an answer stops itself this long
 // into the wait. The desk states the same figure (runner-sandboxed's
@@ -89,6 +90,28 @@ export const REPOSITORY = 'ALYDASH_SANDBOX_REPOSITORY';
 
 export const GIT_TOKEN_PATH = '/api/runner/sandboxed/git-token';
 export const PAUSING_PATH = '/api/runner/sandboxed/pausing';
+// ALYDAS-806. Where the machine says each step it begins, and how long it
+// waits to be heard: one try, since what it says never decides the run.
+export const STEP_PATH = '/api/runner/sandboxed/step';
+// ALYDAS-808. The whole of what a step's report carries, built in one place
+// so infra/sandbox/README.md can name every field of it and a test hold the
+// two together (tests/what-leaves-the-machine.test.ts).
+export function stepBody({ start, step, at, failed = false, line = null }) {
+  return { start, step, at: at.toISOString(), ...(failed ? { failed: true, ...(line === null ? {} : { line }) } : {}) };
+}
+export const STEP_TIMEOUT_MS = 5_000;
+// Gate 6 (2026-12-03). A suite's knob, read by `runner.mjs sandbox` alone: a
+// desk that never answers is waited on for this long, a step.
+export const STEP_TIMEOUT_KNOB = 'ALYDASH_SANDBOX_STEP_TIMEOUT_MS';
+export const STEP_LINE_MAX = 300;
+// Where first boot writes the instant it began (infra/sandbox/first-boot.sh),
+// which is when installing began: the machine can say nothing before it has
+// its token, so it says this after the pickup, with the true time.
+export const BEGAN_FILE = '/opt/alydash-sandbox/first-boot-began';
+export function beganOf(text) {
+  const at = Date.parse(String(text ?? '').trim());
+  return Number.isFinite(at) ? new Date(at) : null;
+}
 export const DONE_PATH = '/api/runner/sandboxed/done';
 
 // What a run's token holds, as the desk mints it (runner-sandboxed's
@@ -226,6 +249,7 @@ const positive = (env, knob, otherwise) => {
 export const SETTING_UP = 'Claude Code · setting up the repository';
 export const setupLimitMs = (env) => positive(env, SETUP_LIMIT_KNOB, SETUP_LIMIT_MS);
 export const gitTokenRetryMs = (env) => positive(env, GIT_TOKEN_RETRY_KNOB, GIT_TOKEN_RETRY_MS);
+export const stepTimeoutMs = (env) => positive(env, STEP_TIMEOUT_KNOB, STEP_TIMEOUT_MS);
 
 // What the credential helper says on its error output when the desk gave no
 // GitHub access, and what a failed clone's reason is read from: git prints
@@ -484,11 +508,26 @@ export function shutdownCommand(env, platform) {
 // out, and so is anything shaped like a token, since a reason can end in a
 // line a repository's setup or git printed. GitHub's tokens, a Claude
 // sign-in, a desk token, and what follows `Bearer` or `Basic` in a header.
-const TOKEN_SHAPES = [/\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+/g, /\bsk-ant-[A-Za-z0-9_-]+/g, /\baly_[A-Za-z0-9_-]+/g];
 export function withoutTokens(text, token) {
-  let out = withoutSecrets(text, token);
-  for (const shape of TOKEN_SHAPES) out = out.replace(shape, '***');
-  return out.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 ***');
+  return withoutTokenShapes(withoutSecrets(text, token));
+}
+
+// ALYDAS-806. The machine's last line, for a step that failed: the last line
+// that says anything, with each secret the machine holds taken out, then
+// every token by its shape, then cut. The desk scrubs and cuts it again.
+//
+// Gate 8 (2026-12-03, security S1). A terminal's escape sequences are taken
+// out whole and first: a token after a colour code was the middle of a word
+// to every shape, a held secret a code splits was not its value, and a line
+// that is only a colour's reset says nothing.
+export function stepLine(text, secrets = []) {
+  const last = withoutEscapes(String(text ?? '')).split('\n').map((line) => line.trim()).filter((line) => line !== '').at(-1);
+  if (last === undefined) return null;
+  let out = last;
+  for (const secret of secrets) out = withoutSecrets(out, secret);
+  // ALYDAS-806 (2026-12-03). By character, as the desk cuts it again: a cut
+  // by UTF-16 unit ended the line on half of one.
+  return [...withoutTokens(out, '')].slice(0, STEP_LINE_MAX).join('');
 }
 
 export function setupFailed(code, tail) {

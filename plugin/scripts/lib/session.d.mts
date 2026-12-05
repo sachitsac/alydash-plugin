@@ -6,6 +6,7 @@ import type { Usage } from './usage.mjs';
 export type HookEvent =
   | 'SessionStart'
   | 'UserPromptSubmit'
+  | 'PreToolUse'
   | 'PostToolUse'
   | 'Stop'
   | 'SessionEnd'
@@ -65,6 +66,9 @@ export type HeartbeatBody = {
   // blank to clear either; and the session's tokens and estimated cost.
   prompt?: string;
   tool?: string;
+  // ALYDAS-807. When the tool going on began, null for none; once the laptop
+  // is told version 5.
+  toolSince?: string | null;
   // ALYDAS-696, S1. Every kept prompt line with when it was typed, and why
   // none is sent; on every beat but the ended one. ALYDAS-695: the models
   // the session could not price, once the laptop is told version 4.
@@ -101,7 +105,10 @@ export type SessionState = {
   stopped: boolean;
   capped: boolean;
   itemRefused: boolean;
-  pending: string[];
+  // ALYDAS-808. A message with the id the desk gave it; a line with none is its text.
+  pending: Array<string | { id: string; text: string }>;
+  // The messages shown to the session and not yet answered, by id.
+  asked?: string[];
   // ALYDAS-262. Answers not yet shown, worded; and the Asks this session
   // raised that no beat has named to the desk yet. Absent in a state file
   // written before.
@@ -131,6 +138,8 @@ export type SessionState = {
   // written before.
   prompts?: { at: string; line: string }[];
   tool?: string;
+  // ALYDAS-807. When the tool going on began (ms), null when none is.
+  toolSince?: number | null;
   usage?: Usage | null;
   held?: boolean;
   // ALYDAS-515, S1. The opening of the last reply as it will be sent (null:
@@ -174,6 +183,7 @@ export const BRANCH_MAX: number;
 export const STOP_REASON: string;
 export const CAP_NOTICE: string;
 export const MESSAGE_PREFIX: string;
+export function replyHow(command: string): string;
 export const ANSWER_PREFIX: string;
 export const HEARD_MAX: number;
 export const HEARD_ID: RegExp;
@@ -207,6 +217,7 @@ export function promptLine(prompt: unknown): string;
 export function isSystemWake(prompt: unknown): boolean;
 export function replyLine(text: unknown): string | null;
 export function toolName(input: { tool_name?: unknown } | null | undefined): string | null;
+export function toolSinceOf(state: { toolSince?: number | null } | null | undefined): string | null;
 export function budgetStopReason(directive: unknown): string;
 export function heardAsk(input: HookInput): string | null;
 export function answerLine(answer: unknown): string | null;
@@ -232,5 +243,5 @@ export function applyReply(
   event: HookEvent,
   reply: Reply | null,
   state: SessionState | null,
-  context?: { appName?: string },
+  context?: { appName?: string; replyCommand?: ((id: string) => string) | null },
 ): { output: HookOutput | null; state: SessionState | null; followUp: 'ended-beat' | null };

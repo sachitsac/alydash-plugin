@@ -2028,6 +2028,42 @@ def cmd_log(a):
     print(f"logged to phase {n}")
     over_budget(obey_the_write(path, beat))
 
+def cmd_reply(a):
+    """ALYDAS-808. Answer a message a person sent this run from the desk: the
+    desk files the text under that message. Exit 0 filed, 2 refused (a bad id,
+    no text, or the desk said no, in its own sentence), 4 no desk to tell."""
+    path = find_run(a.slug, a.root)
+    run = load(path)
+    if not MESSAGE_ID.fullmatch(a.message or ""):
+        die("that is not a message's id: copy it from the line that gave the message", 2)
+    target = desk_target()
+    if target is None:
+        die("this run reports to no desk, so there is nobody to answer", 4)
+    url, token = target
+    # Gate 8 of ALYDAS-806 (security S4, machine S2). The person's switch holds
+    # back a reply by this command as it holds back one by the plugin's.
+    if not sends_prompt(os.environ):
+        die(f"{SEND_PROMPT_VARIABLE} is off, so no reply text is sent", 2)
+    text = reply_text(a.text, token, held_secrets(os.environ))
+    if not text:
+        die("a reply needs some text", 2)
+    body = {"run": plain(run.get("slug"), "run"), "message": a.message, "text": text}
+    try:
+        desk_request(url, token, "POST", REPLY_ROUTE, body)
+    except DeskUnsafe as e:
+        die("the reply was not sent: " + str(e), 2)
+    except urllib.error.HTTPError as e:
+        said = ""
+        try:
+            said = printable((json.loads(e.read().decode("utf-8", "replace")) or {}).get("error") or "")
+        except Exception:
+            said = ""
+        said = said.replace(token, "[removed]")[:200]
+        die(f"the desk did not take the reply ({e.code})" + (": " + said if said else ""), 2)
+    except Exception as e:
+        die("the reply did not reach the desk: " + type(e).__name__, 2)
+    print(f"pipeline: replied to {a.message}")
+
 def cmd_usage(a):
     path = find_run(a.slug, a.root)
     run = load(path)
@@ -5502,6 +5538,156 @@ def printable(text):
     """A line from the desk made safe for a terminal."""
     return "".join(" " if unsafe(c) else c for c in str(text)).strip()
 
+# ALYDAS-808. A reply to a message from the desk. The id is the desk's own
+# shape for one; the text is cut to what the desk keeps, after anything that
+# looks like a credential is taken out of it, since the text is the agent's
+# own words about work that handles tokens.
+MESSAGE_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
+REPLY_MAX = 2000
+REPLY_ROUTE = "/api/sessions/reply"
+# Gate 8 of ALYDAS-806 (security S2). How much of a reply is read for shapes:
+# the desk's own bound, four times what is sent.
+REPLY_READ_MAX = 8000
+# Gate 8 of ALYDAS-806 (2026-12-03, security S4). The shapes of a secret, taken
+# out of a reply before it leaves. The plugin's own list, shape for shape and
+# in its order (lib/scrub.mjs, which is the desk's:
+# packages/modules/runs/src/scrub-tokens.ts says where each shape comes from),
+# written again here because this script ships alone. It was a third list of
+# four shapes, and let through what a reply by the plugin's command did not.
+# test_scrub.py holds it to the rows of the table those two are held to.
+# Change one and change the others.
+#
+# A net, not a proof. A secret with no shape of its own passes unless
+# something beside it says what it is. The desk scrubs again.
+#
+# Written for Python where the two differ: `\Z` is JavaScript's `$`, and every
+# pattern is ASCII (`\w`, `\b` and a letter's other case are JavaScript's
+# then; `\s` is the six ASCII spaces, where JavaScript also counts the
+# Unicode ones).
+_BODY = r"[A-Za-z0-9_-]+(?:\n(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{8,})*"
+_START = r"(?<![A-Za-z0-9])"
+_QUOTED = r"""(")(?:[^"\\\n]|\\.)+(?=")|(')(?:[^'\\\n]|\\.)+(?=')"""
+_VALUE = r"""(?:[^\s"'&;)<>]|[&;)<>](?![A-Za-z0-9_.%-]{1,64}=)(?=[^\s"']))"""
+_PREFIXES = (
+    r"gh[pousr]_",
+    r"github_pat_",
+    r"sk-ant-",
+    r"aly_",
+    r"sbp_(?=[A-Za-z0-9_]{16})",
+    r"sb_secret_",
+    r"(?:sk|rk)_(?:live|test|prod)_",
+    r"whsec_",
+    r"sk-(?:proj|svcacct|admin)-",
+    r"xox[abeoprs]-(?=[A-Za-z0-9-]{10})",
+    r"xapp-(?=[A-Za-z0-9-]{10})",
+    r"npm_(?=[A-Za-z0-9]{30})",
+    r"vercel_(?=[A-Za-z0-9_-]{16})",
+    r"vc[a-z]_(?=[A-Za-z0-9_-]{20})",
+)
+_I = re.ASCII | re.IGNORECASE
+# name, pattern, what is put in its place. In the plugin's order: an address
+# first, so its password is gone before a later shape reads half of it; a
+# header's value and `name=value` last, so they see what the token shapes left.
+TOKEN_SHAPES = (
+    ("address", re.compile(r":\/\/(?:[^\s@/:]{0,256}:[^\s]{0,1024}|[^\s@/]{0,1024})@(?=[^\s@/])", re.ASCII), "://"),
+    ("private key", re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|\Z)", re.ASCII), "***"),
+    ("jwt", re.compile(r"(?:(?<![A-Za-z0-9_-])ey[A-Za-z0-9_-]{8,}|(?<=[_-])ey[A-Za-z0-9_-]{8,256})\.ey[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", re.ASCII), "***"),
+    ("prefix", re.compile(_START + "(?:" + "|".join(_PREFIXES) + ")" + _BODY, re.ASCII), "***"),
+    ("aws key id", re.compile(r"(?<![A-Za-z0-9])(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}(?![A-Za-z0-9])", re.ASCII), "***"),
+    ("bearer", re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+", _I), r"\g<1> ***"),
+    ("authorization", re.compile(r"(\bAuthorization\s*[:=]\s*(?:token\s+)?)(?!Bearer\b|Basic\b)[\w=~@.+/-]{8,}", _I), r"\g<1>***"),
+    ("key header", re.compile(r"(\b(?:x-)?(?:[a-z]+-)?(?:api-?)?(?:key|token)\s*:\s*)[\w=~@.+/-]{8,}", _I), r"\g<1>***"),
+    ("bypass header", re.compile(r"""(\bx-vercel-protection-bypass["']?\s*[:=]\s*["']?)[^\s"'&]{6,}""", _I), r"\g<1>***"),
+    ("flag", re.compile(r"""(--(?:[A-Za-z0-9]+[-_]){0,6}(?:pass(?:word|wd|phrase)?|pwd|token|secret|credentials?|(?:api|access|private)?key)(?:=|[ \t]+))(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|(?!-)[^\s"']+)""", _I), r"\g<1>***"),
+    ("named value", re.compile(r"""((?:pass(?:word|wd|phrase)|pwd|secret|token|credentials?|api[_-]?key|access[_-]?key|[_-]key)["']?[ \t]*:[ \t]*)(?:""" + _QUOTED + r"""|(["']?)[^\s"']{6,})""", _I), r"\g<1>\g<2>\g<3>\g<4>***"),
+    ("assignment", re.compile(r"""((?:pass(?:word|wd)?|pwd|token|secret|credential|api[_-]?key|access[_-]?key|[_-]key)[A-Za-z0-9_-]{0,64}\s*=\s*)(?:""" + _QUOTED + r"""|(["']?)""" + _VALUE + r"""{6,})""", _I), r"\g<1>\g<2>\g<3>\g<4>***"),
+)
+# An AWS secret access key has no shape but its length: forty of base64's
+# characters. Taken out only beside a key id, where it is what it looks like.
+AWS_KEY_ID = re.compile(r"(?<![A-Za-z0-9])(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}(?![A-Za-z0-9])", re.ASCII)
+AWS_SECRET = re.compile(r"(?<![A-Za-z0-9/+=])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=])", re.ASCII)
+# A terminal's escape sequences, taken out whole before a shape is read: a
+# colour code ends in a letter, and a token straight after a letter is the
+# middle of a word to every shape.
+ESCAPE_SEQUENCE = re.compile(
+    r"(?:\u001b\[|\u009b)[0-?]*[ -/]*[@-~]"
+    r"|(?:\u001b[\]PX^_]|[\u0090\u0098\u009d-\u009f])[^\u0007\u001b\u009c\n]*(?:\u0007|\u001b\\|\u009c)?"
+    r"|\u001b[ -/]*[0-~]")
+
+def without_escapes(text):
+    return ESCAPE_SEQUENCE.sub("", str(text))
+
+def without_token_shapes(text):
+    out = without_escapes(text)
+    if AWS_KEY_ID.search(out):
+        out = AWS_SECRET.sub("***", out)
+    for _name, pattern, put in TOKEN_SHAPES:
+        out = pattern.sub(put, out)
+    return out
+
+# The plugin's lib/wrap-up.mjs `withoutSecrets`: no address with a name and
+# password in it, and neither the secret nor the header git makes of it.
+_ADDRESS_NAME = re.compile(r"://[^/\s@]*@")
+
+def without_secret(text, secret):
+    out = _ADDRESS_NAME.sub("://", str(text))
+    secret = secret.strip() if isinstance(secret, str) else ""
+    if secret:
+        import base64
+        for one in (secret, base64.b64encode(("x-access-token:" + secret).encode("utf-8")).decode("ascii")):
+            out = out.replace(one, "***")
+    return out
+
+# The plugin's lib/reply.mjs `heldSecrets`. The secrets a session's machine
+# holds, by value, for a reply to have taken out whatever their shape: what a
+# sandbox session signs in with, and whatever else its runner hands it (the
+# names ALYDASH_RUNNER_ENV lists) under a name that says it is a secret. Read
+# from this command's own environment, which is the session's. A value under
+# eight characters is no secret worth a row of stars in every sentence that
+# holds the word.
+SANDBOX_SESSION_ENV = ("CLAUDE_CODE_OAUTH_TOKEN",)
+_SECRET_NAME = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|KEY|AUTH", re.IGNORECASE)
+HELD_MIN = 8
+
+def held_secrets(env):
+    listed = [name.strip() for name in str(env.get("ALYDASH_RUNNER_ENV") or "").split(",")]
+    names = list(SANDBOX_SESSION_ENV) + [name for name in listed if name and _SECRET_NAME.search(name)]
+    held = []
+    for name in names:
+        value = str(env.get(name) or "").strip()
+        if len(value) >= HELD_MIN and value not in held:
+            held.append(value)
+    return held
+
+# The plugin's switch (lib/session.mjs `sendsPrompt`): the values of
+# ALYDASH_SEND_PROMPT that hold back prompt and reply text. A reply by this
+# command is reply text, and is held back with the rest.
+SEND_PROMPT_VARIABLE = "ALYDASH_SEND_PROMPT"
+SEND_PROMPT_OFF = ("0", "false", "off", "no")
+
+def sends_prompt(env):
+    return str(env.get(SEND_PROMPT_VARIABLE) or "").strip().lower() not in SEND_PROMPT_OFF
+
+def _without_shapes(text):
+    """The shapes, read in the first REPLY_READ_MAX characters. The 8,000th can
+    fall inside a token, and a token cut short may be no token to its shape;
+    that half is past the 2,000 sent unless the scrub took most of what stood
+    before it, so when the first 8,000 came to under twice what is sent, the
+    whole text is read instead."""
+    if len(text) <= REPLY_READ_MAX:
+        return without_token_shapes(text)
+    read = without_token_shapes(text[:REPLY_READ_MAX])
+    return read if len(read) >= 2 * REPLY_MAX else without_token_shapes(text)
+
+def reply_text(text, token, secrets=()):
+    """The reply as it leaves: a terminal's escape sequences out whole, this
+    run's own token and what its machine holds out by value, every token shape
+    out of what is read, made safe for a line, then cut."""
+    out = without_escapes(str(text).replace("\r\n", "\n").replace("\r", "\n"))
+    for secret in (token,) + tuple(secrets):
+        out = without_secret(out, secret)
+    return printable(_without_shapes(out.strip()))[:REPLY_MAX]
+
 STOPPED_WAITING = "Stopped from the desk while it waited on your review."
 
 def amount(value):
@@ -5562,6 +5748,13 @@ def obey(path, run, n, directive, ended_already, waiting=False):
         log_event(path, n, "escalated", "message from the desk: " + text)
         refresh(path)
         print(f"pipeline: message from the desk: {text}")
+        # ALYDAS-808. How to answer it, so the reply is filed under the
+        # message on the run's page. The id goes into a line a shell may be
+        # handed, so only a plain one is printed.
+        message = directive.get("id")
+        slug = run.get("slug")
+        if isinstance(message, str) and MESSAGE_ID.fullmatch(message) and isinstance(slug, str) and MESSAGE_ID.fullmatch(slug):
+            print(f'pipeline: to answer it: python3 "{os.path.abspath(__file__)}" reply {slug} {message} "<your answer, up to {REPLY_MAX} characters>"')
         return None
     if kind != "stop":
         return None
@@ -6682,6 +6875,8 @@ def main():
     s = sub.add_parser("set", help="set one ledger key: holds 2,8|none, budget USD (the desk takes a budget from "
                                    "the run's first beat only), or a scalar key")
     s.add_argument("slug"); s.add_argument("key"); s.add_argument("value"); s.set_defaults(fn=cmd_set)
+    s = sub.add_parser("reply", help="answer a message a person sent this run from the desk; the desk files it under the message")
+    s.add_argument("slug"); s.add_argument("message", help="the message's id, from the line that gave it"); s.add_argument("text"); s.set_defaults(fn=cmd_reply)
     s = sub.add_parser("log", help="a line in the run log; every call beats"); s.add_argument("slug"); s.add_argument("message"); s.add_argument("--phase", type=int)
     s.add_argument("--kind", default="log", choices=["log", "dispatched", "landed", "decision", "wrong", "escalated"]); s.set_defaults(fn=cmd_log)
     s = sub.add_parser("usage"); s.add_argument("slug"); s.set_defaults(fn=cmd_usage)

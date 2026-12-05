@@ -73,6 +73,7 @@ python3 "$PIPE" hold  <slug> <n> --force "<reason>"           # hold even when t
 PIPELINE_HOLD_INTERVAL=0.2 python3 "$PIPE" hold <slug> <n>    # tests only: beat and read back every 0.2 s, not every 20 s and 30 s
 python3 "$PIPE" wait  <slug>            # after exit 6 (over budget): beats until a person extends it (0) or ends the run (3); run in the background
 python3 "$PIPE" log   <slug> "<what happened>" --kind decision|escalated|dispatched|landed   # mid-phase
+python3 "$PIPE" reply <slug> <message-id> "<your answer>"   # answer a message from the desk; filed under it on the run's page
 ```
 
 Frame also writes `note <slug> 0 --backstory --fixed-means --wont-change`.
@@ -148,7 +149,13 @@ The plan is written by you and never guessed by the script; `references/gates.md
 § Gate 3 has its shape and the three ways this behaves when it cannot post.
 
 The desk can answer back. A line `pipeline: message from the desk: ...` is a
-person talking to this run from its Now card: read it and act on it. A line
+person talking to this run from its Now card: read it and act on it. The line
+under it, `pipeline: to answer it: ...`, is the command that answers: run it
+with what you did or will do, in a sentence or two (up to 2,000 characters, no
+tokens or secrets), and the desk shows your reply under their message. Exit 0
+filed, 2 refused (the desk's reason is printed; a message takes one reply; or
+`ALYDASH_SEND_PROMPT` is off, which holds reply text back, and nothing was
+sent), 4 no desk. A line
 `pipeline: the desk says stop` with **exit code 3** means a person pressed Stop
 (or turned down more budget): the ledger has already recorded it and ended the
 run on the desk, so stop working, start no further phase, and tell the user

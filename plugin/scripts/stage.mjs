@@ -35,7 +35,8 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CREDENTIALS_FILE, isLive, pickCredential, sendsHeartbeat, writePrivateJson } from './lib/credentials.mjs';
 import { postJson } from './lib/desk.mjs';
-import { AGENT, MESSAGE_PREFIX, SENDS_VERSION, SESSION_KEY, STOP_REASON, cleanMessage, runStartOf, sendsPrompt, statusLine } from './lib/session.mjs';
+import { isMessageId } from './lib/reply.mjs';
+import { AGENT, MESSAGE_PREFIX, SENDS_VERSION, SESSION_KEY, STOP_REASON, cleanMessage, replyHow, runStartOf, sendsPrompt, statusLine } from './lib/session.mjs';
 
 // The seven stages, in order, numbered from 0 as the skill numbers them.
 export const STAGES = ['Sandbox', 'Think', 'Code', 'Lint', 'Commit', 'Test', 'Review'];
@@ -158,6 +159,8 @@ function storeDir(env) {
 
 // hook.mjs's TOLD_FILE: where the laptop keeps that it was told what is sent.
 const TOLD_FILE = 'told.json';
+// ALYDAS-808. The command that answers a message, beside this file.
+const REPLY_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), 'reply.mjs');
 
 // `_cwd` is kept for callers: the repository is the state's, not the call's.
 export async function report(argv, env = process.env, _cwd = process.cwd(), now = new Date()) {
@@ -213,6 +216,11 @@ export async function report(argv, env = process.env, _cwd = process.cwd(), now 
   else if (directive?.kind === 'message' && typeof directive.text === 'string') {
     const text = cleanMessage(directive.text);
     if (text !== null) process.stdout.write(`${MESSAGE_PREFIX}${text}\n`);
+    // ALYDAS-808. With how to answer it, by the message's id, where a reply
+    // may be sent (`reasons`: told, and prompt text on). A message a stage
+    // beat takes is answered by the command alone: this script does not
+    // write the hook's state, so the turn's last words are not sent for it.
+    if (text !== null && reasons && isMessageId(directive.id)) process.stdout.write(`${replyHow(`node "${REPLY_SCRIPT}" ${directive.id} "<your answer>"`)}\n`);
   }
 }
 
