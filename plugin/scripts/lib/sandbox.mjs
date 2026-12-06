@@ -73,9 +73,8 @@ export const SETUP_LIMIT_KNOB = 'ALYDASH_SANDBOX_SETUP_LIMIT_MS';
 export const CRASH_LIMIT = 4;
 export const gaveUpReason = () => `The machine's runner crashed ${CRASH_LIMIT} times in a row, so the run was ended and the machine shut down.`;
 
-// Who a machine's commits are by, in the clone's own configuration. The
-// GitHub Actions job sets none (run.yml), so there was no rule to share. It
-// is not a person and not an address anybody holds (`.invalid` is reserved).
+// Who a machine's commits are by, in the clone's own configuration. It is
+// not a person and not an address anybody holds (`.invalid` is reserved).
 // The GitHub App's own bot identity would be the better one: the desk's
 // git-token answer does not carry it, and would need one more field,
 // `committer: { name, email }`.
@@ -115,7 +114,7 @@ export function beganOf(text) {
 export const DONE_PATH = '/api/runner/sandboxed/done';
 
 // What a run's token holds, as the desk mints it (runner-sandboxed's
-// pickup.ts RUN_TOKEN_SCOPES) and as run.yml files it for an Actions job.
+// pickup.ts RUN_TOKEN_SCOPES).
 export const RUN_TOKEN_SCOPES = Object.freeze(['heartbeat:AgentSession', 'raise:Ask', 'read:WorkItem']);
 
 const REPOSITORY_NAME = /^[A-Za-z0-9_-]+\/[A-Za-z0-9._-]+$/;

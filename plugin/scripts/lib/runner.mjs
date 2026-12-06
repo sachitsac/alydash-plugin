@@ -136,8 +136,7 @@ export const REFUSED_ENV = Object.freeze([
 // 2.1.332: a 720 second command was stopped at 600, and finished with both at
 // 1800000). So every session is given both at 30 minutes, as values the
 // worker sets: they are not names on SESSION_ENV, and a value in the worker's
-// shell, or a name listed in ALYDASH_RUNNER_ENV, changes neither. setup.mjs
-// writes the same two into run.yml for a session on GitHub Actions. They are
+// shell, or a name listed in ALYDASH_RUNNER_ENV, changes neither. They are
 // not on REFUSED_ENV, which is the names that say who a session reports as.
 export const BASH_TIME_LIMIT_MS = 30 * 60 * 1000;
 export const SESSION_LIMITS = Object.freeze({
@@ -316,7 +315,7 @@ export function answerPrompt(outcome, n, decision) {
 }
 
 // What the runner writes on the run's log when it stops waiting because its
-// time ran out (`carry --until`: a GitHub Actions job's token and job last six
-// hours). The Ask is not answered for anyone, so it stays open on the desk.
+// time ran out (`carry --until`). The Ask is not answered for anyone, so it
+// stays open on the desk.
 export const outOfTime = (n) =>
   `Phase ${n} was still waiting on the desk when this job ran out of time, so the runner stopped waiting. The question stays open on the desk.`;

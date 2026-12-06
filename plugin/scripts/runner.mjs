@@ -14,17 +14,18 @@
 //                          ALYDAS-127, S7: waits at the hold a session ended
 //                          at, then resumes that session with the answer, and
 //                          again at its next hold, until it ends at none. The
-//                          worker starts it; run.yml runs it after the action.
+//                          worker starts it.
 //                          With --outcome, it files there how it ended (Gate 8,
 //                          G8C-4), so a carry that died is told from one that
 //                          ended.
 //   wrap-up <worktree> [<session>]
-//                          ALYDAS-752 and ALYDAS-753, S3: the last step of a
-//                          run's job on GitHub Actions. Pushes what the session
-//                          committed and did not push, closes a run still open
-//                          on the desk, and exits non-zero when the run ended
-//                          with no pull request, at no hold, and nobody
-//                          stopped it. The laptop worker never runs it.
+//                          ALYDAS-752 and ALYDAS-753, S3: a run's last step,
+//                          after a carry that left the run open. Pushes what
+//                          the session committed and did not push, closes a
+//                          run still open on the desk, and exits non-zero when
+//                          the run ended with no pull request, at no hold, and
+//                          nobody stopped it. `sandbox` runs the same rules
+//                          (`wrapUp`); the laptop worker never does.
 //   sandbox                ALYDAS-780, S8: what a sandbox machine's unit runs
 //                          at every boot, never a person and never a laptop.
 //                          One start, then it shuts the machine down
@@ -81,21 +82,12 @@
 // its state, so the resumed session is the same run on the desk; whenever
 // carry stops, it sends the beat that closes a run still open (`closeRun`),
 // with the give-up line as its reply when it gave up. The plugin's data
-// folder is the folder of ALYDASH_CREDENTIALS, which the worker and run.yml
-// both set. The laptop worker starts a carry for this as it does at a hold.
+// folder is the folder of ALYDASH_CREDENTIALS, which the worker sets. The
+// laptop worker starts a carry for this as it does at a hold.
 //
-// ALYDAS-786, S4. On a job that holds a GitHub token from the desk's App
-// (lib/agent-token.mjs, which run.yml's token step says), carry asks for the
-// token afresh before each gh call and each resume, and wrap-up once at its
-// start, so a push or a pull request after a hold of more than an hour has a
-// live token; each token is masked on the job's log first, fetched or read
-// from the file, since the session's helper or gh may have fetched it where
-// no mask can be printed (Gate 8 fix, F1; lib/agent-token.mjs says the window
-// that leaves). With no desk token, or a desk that refuses (a person's Stop
-// answers 409), both use
-// GH_TOKEN, the workflow's own, as before. Wrap-up's closing beat carries the
-// last reply of the session's transcript when it can find and read it (prompts
-// on and the laptop told, as the hook's), and carry's give-up line over it.
+// ALYDAS-786. Wrap-up's closing beat carries the last reply of the session's
+// transcript when it can find and read it (prompts on and the laptop told, as
+// the hook's), and carry's give-up line over it.
 //
 // ALYDAS-780, after the first real machine (2 December 2026). A correction
 // to "a headless session is over when its turn ends", which was measured on
@@ -114,7 +106,6 @@ import { fileURLToPath } from 'node:url';
 import { CARRY_ON_TRIES, GAVE_UP, carriedOn, carryOnPrompt, carryOnReason, closingBeat } from './lib/carry-on.mjs';
 import { CREDENTIALS_FILE, ensurePrivateDir, isLive, pickCredential, pluginDataDir, readCredentials, saveCredential, sendsHeartbeat, writePrivateJson } from './lib/credentials.mjs';
 import { deskUrl, getJson, postJson } from './lib/desk.mjs';
-import { withAgentToken } from './lib/agent-token.mjs';
 import { repoOf } from './lib/repo.mjs';
 import {
   ACK_RETRY_MS,
@@ -353,9 +344,8 @@ function endRecordOf(dataDir, session) {
 }
 
 // The plugin's data folder as `carry` knows it: the folder of the store
-// ALYDASH_CREDENTIALS names (the worker sets it to its own data folder's, and
-// run.yml writes the store into the plugin's), else CLAUDE_PLUGIN_DATA. Null
-// when neither says.
+// ALYDASH_CREDENTIALS names (the worker sets it to its own data folder's),
+// else CLAUDE_PLUGIN_DATA. Null when neither says.
 export function dataDirOf(env) {
   const named = String(env.ALYDASH_CREDENTIALS ?? '').trim();
   if (named !== '' && isAbsolute(named)) return dirname(named);
@@ -541,7 +531,7 @@ function foreground(command, args, { cwd, env, until = null }) {
 // at its next hold and whose process stays (claude 2.1.333), so the loop
 // below comes round to that hold and waits at it. Without it, carry runs
 // `claude` in the foreground and waits for it to exit, as it always did:
-// the laptop worker and the job on GitHub Actions pass none.
+// the laptop worker passes none.
 export async function carry({ worktree, session, until = null, env = process.env, outcome = null, leaveOpen = false, holdFor = null, runResumed = null }) {
   const lines = [];
   // F6 of the fix pass after Gate 8. A resume is said as it happens, before
@@ -550,9 +540,7 @@ export async function carry({ worktree, session, until = null, env = process.env
   const say = (line) => process.stdout.write(`${line}\n`);
   const holdEnv = { ...env, CLAUDE_CODE_SESSION_ID: session };
   const dataDir = dataDirOf(env);
-  // ALYDAS-786, merged with ALYDAS-780: the caller hands the env that holds
-  // the desk's token when there is one, and the job's own otherwise.
-  const resumed = (args, withEnv = env) => (runResumed === null ? foreground('claude', args, { cwd: worktree, env: withEnv }) : runResumed(args, { cwd: worktree, env: withEnv }));
+  const resumed = (args) => (runResumed === null ? foreground('claude', args, { cwd: worktree, env }) : runResumed(args, { cwd: worktree, env }));
   let last = null;
   const ends = async (ended, line, reply = null, prUrl = null) => {
     if (dataDir !== null && leaveOpen) {
@@ -604,9 +592,7 @@ export async function carry({ worktree, session, until = null, env = process.env
       // F8d: only a pull request that counts, on a branch that is the run's
       // (`sessionPullRequest`). With no start known, GitHub is not asked and
       // the session is resumed, as before the first fix pass.
-      // ALYDAS-786, S4. The desk's token, asked afresh, for gh and the resume.
-      const withToken = (await withAgentToken(env)).env;
-      const delivered = await sessionPullRequest(worktree, withToken, { dataDir, session, unknownStart: 'skip' });
+      const delivered = await sessionPullRequest(worktree, env, { dataDir, session, unknownStart: 'skip' });
       if (delivered.start.at === null && !lines.includes(CARRY_START_UNKNOWN)) lines.push(CARRY_START_UNKNOWN);
       if (delivered.unsaid === true && !lines.includes(FIELDS_MISSING)) lines.push(FIELDS_MISSING);
       if (delivered.pullRequest === true) {
@@ -617,7 +603,7 @@ export async function carry({ worktree, session, until = null, env = process.env
       const next = carriedOn(record);
       writePrivateJson(lastFileOf(dataDir, session), next);
       say(`The session ended with a command of its own still running; resuming session ${session} (carry-on ${next.tries} of ${CARRY_ON_TRIES}).`);
-      await resumed(resumeArgs(carryOnPrompt(record), session), withToken);
+      await resumed(resumeArgs(carryOnPrompt(record), session));
       continue;
     }
     if (heldKey(held) === last) {
@@ -643,21 +629,18 @@ export async function carry({ worktree, session, until = null, env = process.env
     }
     const prompt = answerPrompt(outcome, held.n, lastDecision(eventsOf(ledger.path), held.n));
     say(`Phase ${held.n} was answered on the desk; resuming session ${session}.`);
-    // ALYDAS-786, S4. After a hold of any length, a token with its hour ahead of it.
-    const resumeEnv = (await withAgentToken(env)).env;
     // ALYDAS-752, S2. The end record there is of the turn that ended at this
     // hold (the hold's own command was what it left running): it is not acted
     // on once the session has been resumed past it.
     const before = dataDir === null ? null : endRecordOf(dataDir, session);
     if (before !== null) writePrivateJson(lastFileOf(dataDir, session), { ...before, used: true });
-    await resumed(resumeArgs(prompt, session), resumeEnv);
+    await resumed(resumeArgs(prompt, session));
   }
 }
 
 // ---------------------------------------------------------------------------
-// ALYDAS-752 and ALYDAS-753, S3. The last step of a run's job on GitHub
-// Actions, which run.yml runs whatever the steps before it did. The rules
-// are lib/wrap-up.mjs's.
+// ALYDAS-752 and ALYDAS-753, S3. A run's last step, run whatever came before
+// it. The rules are lib/wrap-up.mjs's.
 
 // A command to its end: whether it succeeded, and what it printed.
 function ran(command, args, { cwd, env, timeout = 60_000 }) {
@@ -692,12 +675,8 @@ function ran(command, args, { cwd, env, timeout = 60_000 }) {
 //      carries the give-up line when carry gave up.
 //
 // The last line printed is the verdict, and the code is the job's.
-export async function wrapUp({ worktree, session = '', env: given = process.env }) {
+export async function wrapUp({ worktree, session = '', env = process.env }) {
   const lines = [];
-  // ALYDAS-786, S4. The desk's token when the job holds one and the desk still
-  // answers (masked first, fetched or kept); else GH_TOKEN, the workflow's. One
-  // fetch serves the step: git reads its header once per command.
-  const env = (await withAgentToken(given)).env;
   const token = String(env.GH_TOKEN ?? '').trim();
   const local = async (args) => {
     const said = await git(worktree, args, 30_000);
@@ -2126,9 +2105,9 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
   // run for the setup is ended here.
   if (setupOpen() && sessionReported()) await endSetup();
 
-  // The session ended. The carry rules decide what follows, as they do for a
-  // job on GitHub Actions: carried on now, held at a question, or over. A run
-  // filed as over already is only wrapped up.
+  // The session ended. The carry rules decide what follows: carried on now,
+  // held at a question, or over. A run filed as over already is only wrapped
+  // up.
   if (state.ended !== 'done' && state.ended !== 'failed') {
     const carried = await carry({ worktree: state.worktree, session: state.session, env: sessionEnv, leaveOpen: true, holdFor: selfStopMs(env), runResumed });
     for (const line of carried.lines) say(line);

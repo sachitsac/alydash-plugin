@@ -1,6 +1,5 @@
 // ALYDAS-752, S2. Carrying a session on. A headless session (`claude -p`) is
-// over when its turn ends, and on GitHub Actions the action ends it at the end
-// of its first turn. So a session a runner started that began its test suite
+// over when its turn ends. So a session a runner started that began its test suite
 // in the background and ended its turn to wait was simply over, and the
 // command died with it. These are the rules for resuming such a session; the
 // hook (hook.mjs) and the runner (runner.mjs carry, and the laptop worker) are
@@ -148,12 +147,13 @@ export function leavesOpen(record, facts) {
   return why === 'resume' || why === 'gave-up';
 }
 
-// ALYDAS-752, S3 follow-up. On GitHub Actions the job's last step
-// (`runner.mjs wrap-up`) pushes what the session committed and then closes
-// the run, so its closing beat says what origin has. A run the hook ended at
+// ALYDAS-752, S3 follow-up. A run's last step (runner.mjs `wrapUp`) pushes
+// what the session committed and then closes the run, so its closing beat
+// says what origin has. A run the hook ended at
 // SessionEnd was closed before that push, saying not pushed, and its state
-// and end record went with it, a person's stop among them. So run.yml tells
-// each session it runs that the step follows, with ALYDASH_RUN_WRAP_UP=1,
+// and end record went with it, a person's stop among them. So a runner that
+// runs that step (a sandbox machine, lib/sandbox.mjs) tells each session it
+// runs that the step follows, with ALYDASH_RUN_WRAP_UP=1,
 // and the hook of a session told so sends no ended beat at SessionEnd and
 // keeps its state and its end record. Only for a session a runner started
 // (ALYDASH_RUN_START), and not while a phase waits on a hold: a session that

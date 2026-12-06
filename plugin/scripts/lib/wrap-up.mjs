@@ -1,5 +1,5 @@
-// ALYDAS-752 and ALYDAS-753, S3. The last step of a run's job on GitHub
-// Actions (`runner.mjs wrap-up`, which run.yml runs with `if: always()`).
+// ALYDAS-752 and ALYDAS-753, S3. A run's last step (`runner.mjs wrap-up`, and
+// `wrapUp` on a sandbox machine), run whatever came before it.
 // A session that committed and never pushed lost its commits with the
 // machine, and a session that delivered nothing ended the job green. These
 // are the step's rules; runner.mjs is the I/O.
@@ -119,8 +119,8 @@ export function wrapUpPlan(facts) {
   return { branch, push, pushes, close, reply, code: failed ? 1 : code, line: `${how} ${what}` };
 }
 
-// run.yml's checkout stores no credential (`persist-credentials: false`), so
-// git is handed GH_TOKEN for the one command that fetches or pushes: as
+// The checkout may store no credential, so git is handed GH_TOKEN for the one
+// command that fetches or pushes: as
 // configuration in that command's environment (GIT_CONFIG_COUNT and its
 // keys, git 2.31 and later), which is written to no file, is in no remote's
 // address, and is no argument another process can list. The header is the

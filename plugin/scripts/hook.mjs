@@ -77,8 +77,8 @@
 // hold ends its run as it always did.
 //
 // ALYDAS-752, S3 follow-up. The same at SessionEnd for a session whose job
-// said its last step follows (ALYDASH_RUN_WRAP_UP=1, which run.yml sets and
-// the laptop worker never does): no ended beat, and the state and the end
+// said its last step follows (ALYDASH_RUN_WRAP_UP=1, which a sandbox machine
+// sets and the laptop worker never does): no ended beat, and the state and the end
 // record kept, whatever the record says, a person's stop included. That step
 // pushes first and then closes the run, so the closing beat says pushed.
 //
@@ -87,14 +87,6 @@
 // no message is taken at the start of a long command. The watcher's next
 // pulse says the two off the state, once the laptop is told SENDS_VERSION 5.
 // Nothing else of a tool is read here: not its input.
-//
-// ALYDAS-786, S4. On a job that holds a GitHub token from the desk's App
-// (run.yml's token step set ALYDASH_AGENT_TOKEN_FROM_DESK=1), SessionStart
-// first takes the token claude-code-action wrote into origin's address back
-// out (lib/agent-token.mjs plainOrigin), so the session's git asks the
-// credential helper run.yml configured, which keeps the token fresh past the
-// hour. The action configures git before it starts Claude Code, so this runs
-// after it. With no desk token nothing is touched.
 
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -116,7 +108,6 @@ import {
 import { DESK_TIMEOUT_MS, connectionOf, deskUrl, postJson, probeConnection } from './lib/desk.mjs';
 import { REPLY_PATH, heldSecrets, repliedFile, turnReplies } from './lib/reply.mjs';
 import { repoOf } from './lib/repo.mjs';
-import { holdsDeskToken, plainOrigin } from './lib/agent-token.mjs';
 import { endRecord, leavesOpen, leftForWrapUp } from './lib/carry-on.mjs';
 import { heldPhase } from './lib/runner.mjs';
 import { notSetUp, notSetUpNotice } from './lib/setup-state.mjs';
@@ -611,11 +602,6 @@ async function hook(env) {
   const input = JSON.parse(readFileSync(0, 'utf8'));
   const event = input?.hook_event_name;
   if (!EVENTS.has(event)) return;
-  // ALYDAS-786, S4. Before anything else, whatever the plugin's connection.
-  if (event === 'SessionStart' && holdsDeskToken(env)) {
-    const at = typeof input.cwd === 'string' && input.cwd !== '' ? input.cwd : process.cwd();
-    if ((await plainOrigin(at)) === null) say("could not take the action's token out of origin's address");
-  }
   const dataDir = (env.CLAUDE_PLUGIN_DATA ?? '').trim();
   if (dataDir === '') return;
   const hasCredentials = existsSync(join(dataDir, CREDENTIALS_FILE));

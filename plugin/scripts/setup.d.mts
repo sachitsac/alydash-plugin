@@ -9,18 +9,9 @@ export const OURS: string;
 export type Outcome = { code: number; lines: string[] };
 
 export function workflowName(text: string): string | null;
-// ALYDAS-518: both workflows read the desk's address from vars.DESK_URL.
+// ALYDAS-518: the sync workflow reads the desk's address from vars.DESK_URL.
 export const DESK_VARIABLE: string;
 export function syncWorkflow(input: { deployName: string | null }): string;
-// ALYDAS-127, S6.
-export const RUN_FILE: string;
-export const PLUGIN_MARKETPLACE: string;
-export const PLUGIN_NAME: string;
-export function runWorkflow(): string;
-// ALYDAS-710: the repository setting an agent's pull request needs, as setup
-// says it and as status says it.
-export const PULL_REQUEST_SETTING: string;
-export const PULL_REQUEST_SETTING_UNREAD: string;
 export function deskFor(
   dataDir: string,
   repo: string,
