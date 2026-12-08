@@ -1326,6 +1326,48 @@ class TestTheDocsTeachTheGate8Refusals(unittest.TestCase):
         for call in skips:
             self.assertIn("--force", call, call)
 
+    def test_the_docs_say_a_run_started_from_the_desk_never_changes_its_holds(self):
+        """ALYDAS-837. The first real Sandboxed run read "change them later
+        (or none)" with nobody at its keyboard, and tried."""
+        waits = self.flat(section(read("SKILL.md"), TestDocsTeachTheHold.WAITS) or "")
+        self.assertIn("A run started from the desk never changes its holds.", waits)
+        self.assertIn("`set <slug> holds` changes nothing, exits 2", waits)
+        self.assertIn("a run started from the desk never changes its holds", self.flat(read("references", "prototype.md")))
+        [line] = [one for one in read("SKILL.md").splitlines() if '"$PIPE" set  <slug> holds' in one]
+        self.assertIn("refused in a run started from the desk", line)
+
+    def test_the_docs_say_gate_7_says_what_came_of_its_evidence(self):
+        """ALYDAS-833. The step was named in two places and skipped; now the
+        phase's own section names it, and each place says the close waits."""
+        for parts in (("SKILL.md",), ("references", "gates.md"), ("references", "phases.md")):
+            with self.subTest(parts=parts):
+                text = self.flat(read(*parts))
+                self.assertIn('evidence <slug> --nothing "<why>"', text)
+                self.assertIn("refuses to close until the run log says what came of the evidence", text)
+        self.assertIn(pipeline.COULD_NOT_POST, self.flat(read("references", "gates.md")))
+
+    def test_the_docs_say_the_browser_line_counts_what_did_not_run(self):
+        """ALYDAS-834. The line carries the tests a failure left unrun, and
+        the gate refuses them unlisted, in the words the script uses."""
+        gates = self.flat(read("references", "gates.md"))
+        self.assertIn("160 passed, 0 failed, 0 did not run", gates)
+        self.assertIn("A test that did not run is counted as a failure is", gates)
+        self.assertIn("did not run and they are not listed as unverified",
+                      pipeline.browser_suite_problem("Browser suite (x, at abc1234): 5 passed, 0 failed, 2 did not run\n"))
+        self.assertIn("carries failures or tests that did not run that are not listed", gates)
+        self.assertIn("with the number that did not run", self.flat(read("references", "phases.md")))
+
+    def test_the_docs_say_one_command_and_when_a_run_may_run_fewer_parts(self):
+        """ALYDAS-835. One command where the project has one, and the parts
+        that hold what a change touches only when CI runs the whole suite."""
+        gates = self.flat(read("references", "gates.md"))
+        self.assertIn("Where the project has one command that runs the whole suite inside the time a command is allowed "
+                      "(in alydash, `pnpm e2e:all`), use that one", gates)
+        self.assertIn("A run may run only the parts of the suite that hold the browser tests its change touches, when the "
+                      "whole suite runs in CI on its pull request", gates)
+        self.assertIn("the line then says which parts ran", gates)
+        self.assertIn("never cut the suite into pieces by hand", gates)
+
     def test_the_docs_say_review_record_waits_for_phase_8_and_counts_renames_once(self):
         gates = self.flat(read("references", "gates.md"))
         self.assertIn("`git diff --numstat -M <base>...HEAD`", gates)

@@ -7,7 +7,10 @@ Skipping is a recorded decision that the board shows in amber, never a quiet
 omission. Phase 2 holds by default, so a skip is the person's ruling:
 `phase <slug> 2 skipped --note "<reason>" --force "<their ruling>"` (a note
 alone is refused while the run holds at 2; a run that does not hold there
-skips with `--note` only).
+skips with `--note` only). Nobody is at the keyboard of a run started from the
+desk, and that is no ruling: a run started from the desk never changes its
+holds to get here, and `set <slug> holds` is refused in one. It holds, and the
+person answers on the desk.
 
 ## Pick the question, then the shape
 

@@ -1986,6 +1986,21 @@ def cmd_set(a):
             holds = parse_holds(a.value)
         except ValueError as e:
             die(f"holds: {e}", 2)
+        # ALYDAS-837. A run a runner started from the desk has nobody at its
+        # keyboard, and the holds are where a person comes in, so such a run
+        # does not change them: the first real Sandboxed run tried to take its
+        # Phase 2 hold away. Nothing is changed, the run log says what was
+        # tried, and the line is beaten so the run's page shows it now.
+        if beat_start() is not None:
+            log_event(path, current_phase(run), "refused",
+                      f"a change to the phases that wait for your review, to {holds_words(holds)}: "
+                      "a run started from the desk keeps the holds it was started with")
+            refresh(path)
+            beat = beat_the_write(path)
+            print("holds not changed: a run started from the desk keeps the phases that wait for a person as they were "
+                  "when it started. A person changes them, from their own terminal.", file=sys.stderr)
+            obey_the_write(path, beat)
+            sys.exit(2)
         run["holds"] = holds
         log_event(path, current_phase(run), "set", f"the phases that wait for your review to {holds_words(holds)}")
         save(path, run)
@@ -3912,6 +3927,10 @@ BROWSER_SUITE_TOTALS = re.compile(r"^[^\n]*\bbrowser suite \([^\n]*?\b\d[\d,]* p
 BROWSER_SUITE_COMMIT = re.compile(r"\b[0-9a-f]{7,40}\b", re.I)
 BROWSER_SUITE_PASSED = re.compile(r"\b(\d[\d,]*) passed\b", re.I)
 BROWSER_SUITE_FAILED = re.compile(r"\b(\d[\d,]*) failed\b", re.I)
+# ALYDAS-834. Playwright counts the tests a failure left unrun apart from the
+# failed ones (`9 did not run`): a serial spec that fails at its third test
+# fails one and leaves the rest. Read as `failed` is.
+BROWSER_SUITE_DID_NOT_RUN = re.compile(r"\b(\d[\d,]*) did not run\b", re.I)
 NO_BROWSER_SUITE = re.compile(r"\bno browser suite\b(?=\s*(?:[.;:,)`'\"]|$))", re.I | re.M)
 
 UNVERIFIED_HEADING = re.compile(r"^(#+)[^\n]*\bunverified\b[^\n]*$", re.I | re.M)
@@ -3936,10 +3955,24 @@ def failures_listed(text, failed):
     return any(re.search(r"\bbrowser suite\b", section, re.I) or count.search(section)
                for section in unverified_sections(text))
 
+def unrun_listed(text, unrun):
+    """Gate 8 (ALYDAS-834). Tests that did not run are listed where a line
+    that says unverified, or a line under an Unverified heading, gives their
+    number and says they did not run (or were left unrun). Naming the browser suite, or the
+    failures' number, lists the failures and not these."""
+    count = re.compile(r"\b%d\b" % unrun)
+    def said(line):
+        return (count.search(line) and re.search(r"\b(did not run|not run|unrun)\b", line, re.I)
+                and not BROWSER_SUITE_TOTALS.match(line))
+    if any("unverified" in line.lower() and said(line) for line in text.split("\n")):
+        return True
+    return any(said(line) for section in unverified_sections(text) for line in section.split("\n"))
+
 def browser_suite_problem(text):
     """Gate 7's browser suite check (ALYDAS-553): None when the evidence doc
     gives good totals, or has no totals line and says there is no browser
-    suite; else what is wrong, in words. A doc with a totals line is judged
+    suite; else what is wrong, in words. Good totals carry no failure and no
+    test that did not run (ALYDAS-834) that is not listed as unverified. A doc with a totals line is judged
     by it, and `no browser suite` beside a totals line excuses nothing
     (Gate 8, W1 and W2)."""
     told = []
@@ -3948,6 +3981,8 @@ def browser_suite_problem(text):
         passed = int(BROWSER_SUITE_PASSED.search(said).group(1).replace(",", ""))
         failed_at = BROWSER_SUITE_FAILED.search(said)
         failed = int(failed_at.group(1).replace(",", "")) if failed_at else 0
+        unrun_at = BROWSER_SUITE_DID_NOT_RUN.search(said)
+        unrun = int(unrun_at.group(1).replace(",", "")) if unrun_at else 0
         if not BROWSER_SUITE_COMMIT.search(said):
             told.append("names no commit (a template's <sha> is not one): put the commit the suite ran on in it")
         elif passed == 0:
@@ -3955,6 +3990,11 @@ def browser_suite_problem(text):
         elif failed > 0 and not failures_listed(text, failed):
             told.append(f"says {failed} failed and they are not listed as unverified: fix them, or show they fail on "
                         f"main too and list them under an '## Unverified' heading that names the browser suite")
+        elif unrun_at is None and re.search(r"\be2e:all\b", said):
+            told.append("is pnpm e2e:all's and does not say how many did not run: paste the whole line the command printed")
+        elif unrun > 0 and not unrun_listed(text, unrun):
+            told.append(f"says {unrun} did not run and they are not listed as unverified: a failure left them unrun, so "
+                        f"fix it and run them, or write '{unrun} did not run' and why under an '## Unverified' heading")
         else:
             return None
     if told:
@@ -3962,7 +4002,7 @@ def browser_suite_problem(text):
     if NO_BROWSER_SUITE.search(text):
         return None
     return ("evidence doc has no browser suite totals: add a line like "
-            "'Browser suite (pnpm e2e, final tree at <sha>): 160 passed, 0 failed', "
+            "'Browser suite (pnpm e2e, final tree at <sha>): 160 passed, 0 failed, 0 did not run', "
             "or say 'no browser suite'")
 
 def run_checks(run, n):
@@ -4046,6 +4086,13 @@ def run_checks(run, n):
             if suite is not None:
                 probs.append(Problem(suite, "the evidence doc's browser suite totals do not show it ran green, "
                                             "or are missing and it does not say there is none"))
+        # ALYDAS-833. The first real Sandboxed run closed this gate without
+        # running `evidence`, and its item was left with no criterion met and
+        # no word why. A run that could post says what came of it first.
+        if evidence_owed(run):
+            probs.append(Problem(f"Gate 7 has not said what came of its evidence: post it with evidence {slug} --plan <file.json>, "
+                                 f"or, when no criterion can be shown, say so with evidence {slug} --nothing \"<why>\"",
+                                 "Gate 7 has not said what came of its evidence: posted, could not post, or nothing to post"))
     elif n == 8:
         hits = need(f"measurements/*{slug}*review*.md", "review doc")
         if hits and not re.search(r"\b(blocks|fix-now|defer)\b", open(hits[-1]).read(), re.I):
@@ -4728,7 +4775,7 @@ LOG_WORDS = {
     "left-out": "Left out: {}", "decided": "Decided: {}", "measured": "Measured: {}", "wrong": "Went wrong: {}",
     "overruled": "Overruled: {}", "wrote": "Wrote {}", "dropped": "Took off {}", "term": "Term: {}", "row": "Table row: {}",
     "deferred": "Left for later: {}", "set": "Set {}", "escalated": "Escalated: {}", "dispatched": "Dispatched: {}",
-    "landed": "Landed: {}", "decision": "Decision: {}", "story": None, "log": None,
+    "landed": "Landed: {}", "decision": "Decision: {}", "refused": "Refused: {}", "story": None, "log": None,
     "ui-gate": "UI gate {}",
 }
 
@@ -6322,7 +6369,52 @@ def poster_url(url):
     netloc = THIS_MACHINE + (f":{parts.port}" if parts.port else "")
     return urllib.parse.urlunsplit(("http", netloc, parts.path, parts.query, parts.fragment))
 
+# ALYDAS-833. What came of a gate's evidence, which each of these events
+# carries under `evidence`: the poster posted it, it could not be posted (the
+# desk refused it, the desk's address is one the token may not go to, or the
+# poster did not start), or the run said this gate has nothing to post.
+# `phase 7 done` reads for one of them (`evidence_owed`).
+EVIDENCE_POSTED, EVIDENCE_REFUSED, EVIDENCE_NOTHING = "posted", "refused", "nothing"
+EVIDENCE_OUTCOMES = (EVIDENCE_POSTED, EVIDENCE_REFUSED, EVIDENCE_NOTHING)
+COULD_NOT_POST = "Gate 7 could not post its evidence to the board"
+
+def evidence_owed(run):
+    """Whether Gate 7 still has to say what came of its evidence: the
+    repository carries a poster, the run has a desk credential to post with,
+    and the run log holds none of the three outcomes. A repository with no
+    poster and a run with no credential owe nothing, as before."""
+    if poster_in(os.getcwd()) is None:
+        return False
+    url, token, _ = desk_credentials()
+    if not url or not token:
+        return False
+    events = read_events(find_run(run["slug"], run["root"]))
+    return not any(isinstance(ev, dict) and ev.get("evidence") in EVIDENCE_OUTCOMES for ev in events)
+
+def record_evidence(path, kind, outcome, note):
+    """One run-log line under Gate 7 saying what came of the evidence, and a
+    beat, so the run's page shows it now and not at the next boundary. Answers
+    what `obey_the_write` needs."""
+    log_event(path, 7, kind, note, {"evidence": outcome})
+    refresh(path)
+    return beat_the_write(path)
+
 def cmd_evidence(a):
+    said_nothing = a.nothing is not None
+    if said_nothing == (a.plan is not None):
+        die("evidence takes one of --plan <file.json>, which posts, or --nothing \"<why>\", which says this gate has nothing to post", 2)
+    if said_nothing:
+        # The run's own word that no criterion can be shown, with its reason.
+        _, token, _ = desk_credentials()
+        why = " ".join(redacted(a.nothing, token).split()) if token else " ".join(a.nothing.split())
+        if not said(why):
+            die("--nothing needs the reason this gate has nothing to post", 2)
+        path = find_run(a.slug, a.root)
+        beat = record_evidence(path, "decided", EVIDENCE_NOTHING, f"Gate 7 posts no evidence: {why}"[:LOG_NOTE_MAX])
+        print("recorded: Gate 7 posts no evidence")
+        over_budget(obey_the_write(path, beat))
+        return
+
     repo = os.getcwd()
     poster = poster_in(repo)
     if poster is None:
@@ -6341,9 +6433,13 @@ def cmd_evidence(a):
 
     # Gate 8, SEC-4. The poster is handed the token under the heartbeat's rule:
     # https, or http to this machine only. Loud, as every way this step does
-    # not post is, and the token is taken out of the quoted URL.
+    # not post is, and the token is taken out of the quoted URL. ALYDAS-833:
+    # and on the run log, as a desk's refusal is.
     refusal = url_refusal(url)
     if refusal:
+        path = find_run(a.slug, a.root)
+        beat = record_evidence(path, "escalated", EVIDENCE_REFUSED, redacted(f"{COULD_NOT_POST}: {refusal}", token)[:LOG_NOTE_MAX])
+        obey_the_write(path, beat)
         raise SystemExit(redacted(f"pipeline: nothing was posted. {refusal}", token))
 
     if not os.path.isfile(a.plan):
@@ -6356,7 +6452,11 @@ def cmd_evidence(a):
         env = dict(os.environ, **{URL_VARIABLE: poster_url(url), TOKEN_VARIABLE: token})
         answer = subprocess.run(command, capture_output=True, text=True, timeout=POSTER_TIMEOUT_S, env=env)
     except Exception as e:
-        raise SystemExit(redacted(f"the poster did not run ({type(e).__name__}: {e})", token))
+        failed = redacted(f"the poster did not run ({type(e).__name__}: {e})", token)
+        path = find_run(a.slug, a.root)
+        beat = record_evidence(path, "escalated", EVIDENCE_REFUSED, f"{COULD_NOT_POST}: {failed}"[:LOG_NOTE_MAX])
+        obey_the_write(path, beat)
+        raise SystemExit(failed)
 
     out = (answer.stdout or "") + (answer.stderr or "")
     print(redacted(out.strip(), token))
@@ -6368,17 +6468,20 @@ def cmd_evidence(a):
     # it mattered. Clamped because a run log is read, and a poster that decided
     # to print a file is not allowed to make it unreadable.
     path = find_run(a.slug, a.root)
-    line = "posted its evidence to the board" if answer.returncode == 0 else "could not post its evidence to the board"
-    said = " / ".join(part.strip() for part in out.strip().splitlines() if part.strip()) or "no output"
+    posted = answer.returncode == 0
+    line = "Gate 7 posted its evidence to the board" if posted else COULD_NOT_POST
+    said_it = " / ".join(part.strip() for part in out.strip().splitlines() if part.strip()) or "no output"
     # Gate 8 (ALYDAS-245), C-5. Redacted, then cut: cut first, a token lying
     # across the cut is no longer the whole token, and its start stays behind.
-    log_event(path, 7, "landed" if answer.returncode == 0 else "escalated",
-              redacted(f"Gate 7 {line}: {said}", token)[:LOG_NOTE_MAX])
-    refresh(path)
+    # ALYDAS-833: the line is beaten, so the run's page says it at once.
+    beat = record_evidence(path, "landed" if posted else "escalated", EVIDENCE_POSTED if posted else EVIDENCE_REFUSED,
+                           redacted(f"{line}: {said_it}", token)[:LOG_NOTE_MAX])
+    obeyed = obey_the_write(path, beat)
 
-    if answer.returncode != 0:
+    if not posted:
         raise SystemExit(f"pipeline: the desk did not take this run's evidence. The gate is not held open by it - "
                          f"close the phase and record the failure rather than claiming the board shows what it does not.")
+    over_budget(obeyed)
 
 def redacted(line, token):
     """The poster never prints the token and neither does this, in any spelling."""
@@ -6883,7 +6986,9 @@ def main():
     s = sub.add_parser("render"); s.add_argument("slug"); s.set_defaults(fn=cmd_render)
 
     s = sub.add_parser("evidence", help="post this run's Gate 7 evidence to the desk")
-    s.add_argument("slug"); s.add_argument("--plan", required=True)
+    s.add_argument("slug")
+    s.add_argument("--plan", help="the plan file: which criteria this run showed, and with which screenshots")
+    s.add_argument("--nothing", metavar="WHY", help="say this gate has nothing to post, and why (ALYDAS-833)")
     s.set_defaults(fn=cmd_evidence)
     # ALYDAS-175, S2. The run waits on the desk for a person's review of phase n.
     s = sub.add_parser("hold", help="close phase n through a person's review on the desk: raise the question, wait, read the answer")

@@ -161,10 +161,18 @@ surface, read the console, confirm the request and the row. Write
 that could not be observed is listed as unverified, never omitted. A run that
 changed a rendered surface also measures each screen it touched while the app
 is up, and commits the measurement files (`ui-gate.md` § Measuring). Run the
-project's browser suite on the final tree and paste its totals under a
-`Browser suite (` line, or write `no browser suite` (`gates.md` §3, Run the
+project's browser suite on the final tree, by its one command where it has
+one, and paste its totals under a `Browser suite (` line, with the number that
+did not run, or write `no browser suite` (`gates.md` §3, Run the
 project's browser suite); `phase 7 done` refuses an evidence doc with neither. Board
 table: `#, Observed, State` with `observed`, `pending`, or `unverified`.
+
+Then post what the gate showed. In a repository with a poster
+(`scripts/post-evidence.ts`), run `evidence <slug> --plan <file.json>`, or
+`evidence <slug> --nothing "<why>"` when no criterion can be shown (`gates.md`
+§3, Put the evidence where the work is tracked). On a run with a desk
+credential, `phase 7 done` refuses to close until the run log says what came
+of the evidence: posted, could not post, or nothing to post.
 
 Observe the shipped thing, not a stand-in built for the check: the
 migration's own SQL and not a paraphrase of it, the real viewport size, the

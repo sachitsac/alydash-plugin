@@ -223,7 +223,180 @@ class PosterAddressCase(unittest.TestCase):
         for url in ("https://desk.example.com/base", "https://desk.localhost:4700", "http://localhost:3000",
                     "http://127.0.0.1:3000", "http://[::1]:3000"):
             with self.subTest(url):
-                self.assertEqual(self.handed(url), (url, ""))
+                # ALYDAS-833. Only what the poster is handed: `evidence` now
+                # beats its outcome, and a beat to an https name asks the
+                # resolver as every beat to that desk does.
+                self.assertEqual(self.handed(url)[0], url)
+
+
+from test_heartbeat import Listener, ScratchRunCase  # noqa: E402
+
+
+class EvidenceOutcomeCase(ScratchRunCase):
+    """ALYDAS-833. The first real Sandboxed run closed Gate 7 without running
+    this step, and nothing said so. So what came of the evidence is one line
+    on the run log that the desk is told at once, and Gate 7 does not close
+    in a repository with a poster and a desk until that line is there: posted,
+    could not post, or this gate has nothing to post."""
+
+    PICTURE = ("# Evidence\n\n![The page](screenshots/page.png)\n"
+               "Browser suite (pnpm e2e, final tree at abc1234): 160 passed, 0 failed\n")
+
+    def with_poster(self, command):
+        os.makedirs(os.path.join(self.tmp.name, "scripts"), exist_ok=True)
+        open(os.path.join(self.tmp.name, "scripts", "post-evidence.ts"), "w").close()
+        with open(os.path.join(self.tmp.name, "package.json"), "w") as handle:
+            json.dump({"name": "scratch", "scripts": {"post-evidence": command}}, handle)
+        with open(os.path.join(self.tmp.name, "plan.json"), "w") as handle:
+            handle.write("{}")
+
+    def at_gate_7(self):
+        """A run whose Gate 7 is written and would close but for its evidence."""
+        self.init_scratch("--hold", "none")
+        self.assertEqual(self.run_pipeline("phase", "scratch", "7", "start").returncode, 0)
+        self.assertEqual(self.run_pipeline("note", "scratch", "7", "--plain", "Said.").returncode, 0)
+        for i in (1, 2, 3, 4):
+            self.assertEqual(self.run_pipeline("step", "scratch", "7", str(i), "done").returncode, 0)
+        os.makedirs(os.path.join(self.root, "measurements"), exist_ok=True)
+        with open(os.path.join(self.root, "measurements", "2026-09-13-scratch-evidence.md"), "w",
+                  encoding="utf-8") as f:
+            f.write(self.PICTURE)
+
+    def events(self):
+        found = glob.glob(os.path.join(self.root, "boards", "*-scratch.events.jsonl"))
+        with open(found[0]) as handle:
+            return [json.loads(line) for line in handle if line.strip()]
+
+    def outcomes(self):
+        return [(e.get("event"), e.get("evidence")) for e in self.events() if e.get("evidence")]
+
+    def log_texts(self, desk):
+        """Every run-log line the desk was sent, in the words it shows."""
+        return [entry["text"] for body in desk.bodies() for entry in (body.get("ledger") or {}).get("log") or []]
+
+    def test_a_refusal_is_one_line_on_the_run_log_and_the_desk_is_told_at_once(self):
+        self.with_poster("echo You cannot attach images to work items.; exit 1")
+        self.at_gate_7()
+        with Listener() as desk:
+            env = {URL_VARIABLE: desk.url, TOKEN_VARIABLE: SECRET}
+            desk.clear()
+            out = self.run_pipeline("evidence", "scratch", "--plan", "plan.json", env=env)
+            self.assertNotEqual(out.returncode, 0)
+            self.assertEqual(self.outcomes(), [("escalated", "refused")])
+            self.assertEqual(len(desk.requests), 1, "the command beats once, and does not wait for the next boundary")
+            said = [text for text in self.log_texts(desk) if "could not post its evidence to the board" in text]
+            self.assertEqual(len(said), 1, self.log_texts(desk))
+            self.assertIn("You cannot attach images to work items.", said[0])
+            self.assertNotIn(SECRET, json.dumps(desk.bodies()))
+
+    def test_a_post_is_told_to_the_desk_at_once_too(self):
+        self.with_poster("echo attached 1 screenshot and ticked 2 criteria")
+        self.at_gate_7()
+        with Listener() as desk:
+            env = {URL_VARIABLE: desk.url, TOKEN_VARIABLE: SECRET}
+            desk.clear()
+            out = self.run_pipeline("evidence", "scratch", "--plan", "plan.json", env=env)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(self.outcomes(), [("landed", "posted")])
+            self.assertEqual(len(desk.requests), 1)
+            self.assertTrue(any("posted its evidence to the board" in text for text in self.log_texts(desk)))
+
+    def test_an_address_the_token_may_not_go_to_is_written_down(self):
+        """It wrote nothing before, so the run log had no trace of a gate that
+        tried to post and could not."""
+        self.with_poster("echo should not run")
+        self.at_gate_7()
+        out = self.run_pipeline("evidence", "scratch", "--plan", "plan.json",
+                                env={URL_VARIABLE: "http://desk.example", TOKEN_VARIABLE: SECRET})
+        self.assertNotEqual(out.returncode, 0)
+        self.assertNotIn("should not run", out.stdout)
+        self.assertEqual(self.outcomes(), [("escalated", "refused")])
+        note = [e for e in self.events() if e.get("evidence")][0]["note"]
+        self.assertIn("could not post its evidence to the board", note)
+        self.assertIn("must be https", note)
+        self.assertNotIn(SECRET, json.dumps(self.events()))
+
+    def test_a_missing_plan_is_no_outcome(self):
+        """A path that is not a file is a slip of the hand, and must not be
+        what lets Gate 7 close."""
+        self.with_poster("echo should not run")
+        self.at_gate_7()
+        out = self.run_pipeline("evidence", "scratch", "--plan", "nope.json",
+                                env={URL_VARIABLE: "https://example.invalid", TOKEN_VARIABLE: SECRET})
+        self.assertNotEqual(out.returncode, 0)
+        self.assertEqual(self.outcomes(), [])
+
+    def test_nothing_to_post_is_said_with_its_reason(self):
+        self.with_poster("echo should not run")
+        self.at_gate_7()
+        with Listener() as desk:
+            env = {URL_VARIABLE: desk.url, TOKEN_VARIABLE: SECRET}
+            desk.clear()
+            out = self.run_pipeline("evidence", "scratch", "--nothing", "no criterion shows on a screen", env=env)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertNotIn("should not run", out.stdout)
+            self.assertEqual(self.outcomes(), [("decided", "nothing")])
+            self.assertEqual(len(desk.requests), 1)
+            self.assertTrue(any("Gate 7 posts no evidence: no criterion shows on a screen" in text
+                                for text in self.log_texts(desk)), self.log_texts(desk))
+        # A reason is required, and one of the two ways is.
+        for args in (("--nothing", ""), ("--nothing", "   "), ()):
+            with self.subTest(args=args):
+                refused = self.run_pipeline("evidence", "scratch", *args)
+                self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+        both = self.run_pipeline("evidence", "scratch", "--plan", "plan.json", "--nothing", "why")
+        self.assertEqual(both.returncode, 2, both.stdout + both.stderr)
+        self.assertEqual(len(self.outcomes()), 1, "a refused call writes nothing")
+
+    def test_gate_7_does_not_close_until_the_evidence_has_an_outcome(self):
+        self.with_poster("echo attached 1 screenshot and ticked 2 criteria")
+        self.at_gate_7()
+        env = {URL_VARIABLE: "https://example.invalid", TOKEN_VARIABLE: SECRET}
+        out = self.run_pipeline("phase", "scratch", "7", "done", env=env)
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("evidence scratch --plan", out.stderr)
+        self.assertIn("evidence scratch --nothing", out.stderr)
+        self.assertNotIn(SECRET, out.stdout + out.stderr)
+        # The run log says it in words, with no command in it.
+        check = [e for e in self.events() if e.get("event") == "check"][-1]["note"]
+        self.assertIn("has not said what came of its evidence", check)
+        self.assertEqual(self.run_pipeline("evidence", "scratch", "--plan", "plan.json", env=env).returncode, 0)
+        out = self.run_pipeline("phase", "scratch", "7", "done", env=env)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_a_refusal_and_nothing_to_post_each_let_it_close(self):
+        for name, poster, args in (("refused", "echo no; exit 1", ("--plan", "plan.json")),
+                                   ("nothing", "echo should not run", ("--nothing", "nothing shows on a screen"))):
+            with self.subTest(name=name):
+                self.setUp()
+                self.with_poster(poster)
+                self.at_gate_7()
+                env = {URL_VARIABLE: "https://example.invalid", TOKEN_VARIABLE: SECRET}
+                self.assertEqual(self.run_pipeline("phase", "scratch", "7", "done", env=env).returncode, 2)
+                self.run_pipeline("evidence", "scratch", *args, env=env)
+                out = self.run_pipeline("phase", "scratch", "7", "done", env=env)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_gate_7_closes_as_before_with_no_poster_or_no_desk(self):
+        """Across the other dimension: the check is for a run that could have
+        posted. A repository with no poster, and a run with no credential,
+        close on the evidence doc alone, as they always have."""
+        for name, poster, env in (("no poster", False, {URL_VARIABLE: "https://example.invalid", TOKEN_VARIABLE: SECRET}),
+                                  ("no credential", True, {})):
+            with self.subTest(name=name):
+                self.setUp()
+                if poster:
+                    self.with_poster("echo should not run")
+                self.at_gate_7()
+                out = self.run_pipeline("phase", "scratch", "7", "done", env=env)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_force_still_closes_it_as_the_persons_ruling(self):
+        self.with_poster("echo should not run")
+        self.at_gate_7()
+        env = {URL_VARIABLE: "https://example.invalid", TOKEN_VARIABLE: SECRET}
+        out = self.run_pipeline("phase", "scratch", "7", "done", "--force", "Sachit said close it", env=env)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
 
 
 if __name__ == "__main__":

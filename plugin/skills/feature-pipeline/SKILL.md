@@ -30,7 +30,7 @@ PIPE="${CLAUDE_PLUGIN_ROOT}/skills/feature-pipeline/scripts/pipeline.py"   # pyt
 | 4 | **Gate: verify the brief** | `references/gates.md` §1 | verdicts appended to the plan | yes |
 | 5 | Dispatch, test-first | §5, `references/tdd.md`, `references/dispatch-contracts.md` | `measurements/<date>-<slug>-S<n>-report.md` with red pasted | per wave |
 | 6 | **Gate: break the guards** | `references/gates.md` §2 | `measurements/<date>-<slug>-residuals.md` | yes |
-| 7 | **Gate: goal achieved** | `references/gates.md` §3; a UI run also measures its screens, `references/ui-gate.md` | `measurements/<date>-<slug>-evidence.md` + screenshots, with the browser suite's totals; on a UI run, `measurements/<date>-<slug>-ui-measure-<screen>-<state>.json` | yes |
+| 7 | **Gate: goal achieved** | `references/gates.md` §3; a UI run also measures its screens, `references/ui-gate.md` | `measurements/<date>-<slug>-evidence.md` + screenshots, with the browser suite's totals; with a poster, the `evidence` outcome on the run log; on a UI run, `measurements/<date>-<slug>-ui-measure-<screen>-<state>.json` | yes |
 | 8 | **Gate: review the diff** | `references/gates.md` §4; a UI run also runs the UI gate, `references/ui-gate.md` | `measurements/<date>-<slug>-review.md` + `measurements/<date>-<slug>-review.json`, recorded with `review record <slug>`, + fixes; on a UI run, `measurements/<date>-<slug>-ui-gate-report-<screen>.json` | yes |
 | 9 | Finish | §9 | `handoffs/<date>-<slug>-resume.md`, PR text if the repo uses PRs | yes |
 
@@ -45,7 +45,7 @@ At Phase 0, before any design work:
 ```
 python3 "$PIPE" init <slug> --title "<Name>" --goal "<one sentence: what changes for a user>"
 python3 "$PIPE" init <slug> --title "<Name>" --goal "..." --hold 2,8   # phases that wait for your review; default 2,8, or 2, or none
-python3 "$PIPE" set  <slug> holds 2,8                                  # change them later (or none); a held phase closes only through hold
+python3 "$PIPE" set  <slug> holds 2,8                                  # change them later (or none); refused in a run started from the desk; a held phase closes only through hold
 python3 "$PIPE" init <slug> --title "<Name>" --goal "..." --budget 5   # what the run may spend, in dollars, before the desk asks a person
 python3 "$PIPE" set  <slug> budget 10                                  # before the first boundary: the desk takes the budget from the run's first beat only
 ```
@@ -146,7 +146,17 @@ python3 "$PIPE" evidence <slug> --plan <file.json>
 ```
 
 The plan is written by you and never guessed by the script; `references/gates.md`
-§ Gate 3 has its shape and the three ways this behaves when it cannot post.
+§ Gate 3 has its shape and what this does when it cannot post. Whatever comes
+of it is one line on the run's page, sent at once: it posted, or it could not
+and why. When this gate has no criterion it can show, say so instead:
+
+```
+python3 "$PIPE" evidence <slug> --nothing "<why>"
+```
+
+In a repository with a poster, on a run with a desk credential, `phase 7 done`
+refuses to close until the run log says what came of the evidence: one of
+those three.
 
 The desk can answer back. A line `pipeline: message from the desk: ...` is a
 person talking to this run from its Now card: read it and act on it. The line
@@ -210,7 +220,11 @@ and Phase 8 (Gate 8, the review) by default, or the ones `init --hold` or
 desk's Review the delivery sheet, opened from Waiting on you, and approves or
 sends it back with a note; a send-back reopens Phase 8 with the note as its
 brief. A ledger from before this default, with no `holds` key, holds at Phase 2
-only. Such a phase closes through
+only. A run started from the desk never changes its holds. Nobody is at its
+keyboard, and a hold is where a person comes in, so in a session a runner
+started (`ALYDASH_RUN_START` is set) `set <slug> holds` changes nothing, exits 2,
+and puts a line that starts "Refused:" on the run's page. Such a run holds, ends
+its turn there, and is resumed on the answer. Such a phase closes through
 `hold`, never a plain `phase <n> done`, which refuses it (when nobody can answer
 on the desk, see exits 4 and 5 below), and no later phase starts until it is
 answered. A holding phase is not skipped by hand either: `phase <n> skipped

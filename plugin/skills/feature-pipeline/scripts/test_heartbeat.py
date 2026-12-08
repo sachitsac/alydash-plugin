@@ -8525,6 +8525,54 @@ class HoldsCase(HoldHelpers, ScratchRunCase):
         out = self.run_pipeline("set", "scratch", "phases", "2")
         self.assertNotEqual(out.returncode, 0)
 
+    def test_a_run_started_from_the_desk_is_refused_a_change_to_its_holds_and_the_desk_is_told(self):
+        """ALYDAS-837. The first real Sandboxed run tried to take its Phase 2
+        hold away. In a session a runner started (`ALYDASH_RUN_START` is set)
+        `set holds` changes nothing, exits 2, and puts one line on the run
+        log that the desk is sent at once."""
+        self.init_scratch()
+        self.assertEqual(self.run_pipeline("phase", "scratch", "0", "start").returncode, 0)
+        for count, (value, words) in enumerate((("none", "none"), ("8", "Phase 8"), ("2,8", "Phase 2, Phase 8")), start=1):
+            with self.subTest(value=value), Listener() as desk:
+                env = {URL_VARIABLE: desk.url, TOKEN_VARIABLE: "t0k3n", RUN_START_VARIABLE: "s1"}
+                out = self.run_pipeline("set", "scratch", "holds", value, env=env)
+                self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+                self.assertNotIn("holds set", out.stdout)
+                self.assertIn("a run started from the desk keeps the phases that wait for a person", out.stderr)
+                self.assertEqual(self.holds(), [2, 8], "a refused change changes nothing")
+                self.assertEqual(len(desk.requests), 1, "the refusal is sent now, not at the next boundary")
+                body = desk.bodies()[0]
+                self.assertEqual(body["holds"], [2, 8])
+                said = [entry for entry in body["ledger"]["log"] if entry["kind"] == "refused"]
+                self.assertEqual(len(said), count, "one line an attempt: " + json.dumps(body["ledger"]["log"]))
+                self.assertEqual(said[-1]["text"], f"Refused: a change to the phases that wait for your review, to {words}: "
+                                                   "a run started from the desk keeps the holds it was started with")
+        # The same holds are still what the two refusals read: Phase 2 is not skipped past.
+        out = self.run_pipeline("phase", "scratch", "3", "start", env={RUN_START_VARIABLE: "s1"})
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+
+    def test_a_value_that_is_no_list_of_phases_is_refused_as_before_in_a_desk_run_and_logs_nothing(self):
+        self.init_scratch()
+        before = self.events_text()
+        out = self.run_pipeline("set", "scratch", "holds", "2,x", env={RUN_START_VARIABLE: "s1"})
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("holds:", out.stderr)
+        self.assertEqual(self.events_text(), before)
+
+    def test_a_person_s_own_session_still_changes_holds_and_a_desk_run_still_sets_other_keys(self):
+        """Across the other dimension: the refusal is for holds, in a run the
+        desk started. A blank variable is no start, as the beat reads it."""
+        self.init_scratch()
+        for name, env in (("unset", {}), ("empty", {RUN_START_VARIABLE: ""}), ("blank", {RUN_START_VARIABLE: "   "})):
+            with self.subTest(name=name):
+                out = self.run_pipeline("set", "scratch", "holds", "none", env=env)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertEqual(self.holds(), [])
+                self.assertEqual(self.run_pipeline("set", "scratch", "holds", "2,8", env=env).returncode, 0)
+        out = self.run_pipeline("set", "scratch", "budget", "9", env={RUN_START_VARIABLE: "s1"})
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(self.board().get("budget_usd"), 9)
+
     def test_set_holds_is_what_the_refusals_read(self):
         """`set holds none` lifts the wait; `set holds 2` puts it back."""
         self.phase_2_ready()
@@ -9471,6 +9519,84 @@ class Gate7BrowserSuiteCase(ScratchRunCase):
         out = self.close_with(self.PICTURE + "\n" + self.FAILING +
                               "\n## Unverified\n\n- The browser suite's 3 failures fail on main too.\n")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    # ALYDAS-834. A serial spec that fails leaves the tests after it unrun,
+    # and Playwright counts them apart: "40 passed, 0 failed" beside 120 that
+    # did not run was a green line. The line's `did not run` is read as its
+    # `failed` is: above nought, they are listed as unverified or it is refused.
+    UNRUN = "Browser suite (pnpm e2e:all, 4 of 4 parts, at abc1234): 158 passed, 0 failed, 12 skipped, 9 did not run\n"
+
+    def test_tests_that_did_not_run_and_are_not_listed_are_refused(self):
+        self.assert_told(self.close_with(self.PICTURE + "\n" + self.UNRUN), "9 did not run")
+
+    def test_nought_that_did_not_run_passes(self):
+        out = self.close_with(self.PICTURE + "\nBrowser suite (pnpm e2e:all, 4 of 4 parts, at abc1234): "
+                              "158 passed, 0 failed, 12 skipped, 0 did not run\n")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_tests_that_did_not_run_listed_under_an_unverified_heading_pass(self):
+        out = self.close_with(self.PICTURE + "\n" + self.UNRUN +
+                              "\n## Unverified\n\n- The browser suite left 9 tests unrun after a failure that is on main too.\n")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_tests_that_did_not_run_listed_on_an_unverified_line_pass(self):
+        out = self.close_with(self.PICTURE + "\n" + self.UNRUN + "\nThe 9 that did not run are unverified.\n")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_unverified_about_something_else_does_not_excuse_tests_that_did_not_run(self):
+        self.assert_told(self.close_with(self.PICTURE + "\n" + self.UNRUN +
+                                         "\nThe production check stays unverified until the deploy.\n"), "9 did not run")
+
+    def test_listed_failures_do_not_excuse_tests_that_did_not_run(self):
+        """Across the other dimension: the failures' number on an unverified
+        line says nothing about the tests left unrun."""
+        self.assert_told(self.close_with(self.PICTURE + "\nBrowser suite (pnpm e2e:all, 4 of 4 parts, at abc1234): "
+                                         "150 passed, 3 failed, 9 did not run\n\nThe 3 fail on main too and are unverified.\n"),
+                         "9 did not run")
+
+    def test_listed_unrun_tests_do_not_excuse_failures(self):
+        self.assert_told(self.close_with(self.PICTURE + "\nBrowser suite (pnpm e2e:all, 4 of 4 parts, at abc1234): "
+                                         "150 passed, 3 failed, 9 did not run\n\nThe 9 that did not run are unverified.\n"),
+                         "3 failed")
+
+    def test_a_heading_that_lists_only_the_failures_does_not_excuse_unrun_tests(self):
+        """Gate 8. The heading form of the same crossing: a section that
+        names the browser suite and its failures says nothing of the nine."""
+        self.assert_told(self.close_with(self.PICTURE + "\nBrowser suite (pnpm e2e:all, 4 of 4 parts, at abc1234): "
+                                         "150 passed, 3 failed, 9 did not run\n\n## Unverified\n\n"
+                                         "- The browser suite's 3 failures fail on main too.\n"), "9 did not run")
+
+    def test_unrun_tests_listed_under_the_heading_pass(self):
+        out = self.close_with(self.PICTURE + "\n" + self.UNRUN + "\n## Unverified\n\n"
+                              "- The browser suite: 9 did not run, the ones behind a failure on main.\n")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_the_one_command_s_line_without_the_number_is_refused(self):
+        """Gate 8. `pnpm e2e:all` always prints how many did not run, so its
+        line without the number has been cut, and a cut line is not nought."""
+        self.assert_told(self.close_with(self.PICTURE + "\nBrowser suite (pnpm e2e:all, 4 of 4 parts, at abc1234): "
+                                         "158 passed, 0 failed\n"), "does not say how many did not run")
+
+    def test_a_line_from_pnpm_e2e_needs_no_such_number(self):
+        out = self.close_with(self.PICTURE + "\n" + self.LABELLED)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_one_test_that_did_not_run_is_refused(self):
+        """Gate 6. The floor is nought, not one: a single test left unrun is
+        a test nobody saw pass."""
+        self.assert_told(self.close_with(self.PICTURE + "\nBrowser suite (pnpm e2e:all, 4 of 4 parts, at abc1234): "
+                                         "169 passed, 0 failed, 1 did not run\n"), "1 did not run")
+
+    def test_did_not_run_is_read_from_the_totals_line_and_nowhere_else(self):
+        """Gate 6. Words about another run, above the line, are not this
+        run's count."""
+        out = self.close_with(self.PICTURE + "\nOn main last week 9 did not run after a failure.\n\n"
+                              "Browser suite (pnpm e2e:all, 4 of 4 parts, at abc1234): 170 passed, 0 failed, 0 did not run\n")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_no_browser_suite_beside_a_line_with_unrun_tests_is_refused(self):
+        self.assert_told(self.close_with(self.PICTURE + "\n" + self.UNRUN + "\nThis project has no browser suite.\n"),
+                         "9 did not run")
 
     def test_the_screenshot_check_still_stands_beside_it(self):
         out = self.close_with(self.LABELLED)

@@ -168,19 +168,37 @@ the project's own command) once on the final tree, and paste its totals in the
 evidence doc under a line that names it:
 
 ```
-Browser suite (pnpm e2e, final tree at <sha>): 160 passed, 0 failed
+Browser suite (pnpm e2e, final tree at <sha>): 160 passed, 0 failed, 0 did not run
 ```
+
+Where the project has one command that runs the whole suite inside the time a
+command is allowed (in alydash, `pnpm e2e:all`), use that one, and paste the
+line it prints: never cut the suite into pieces by hand, which splits tests
+that lean on each other and runs past the limit one piece at a time.
 
 The line names the suite and the commit it ran on, and carries a number before
 `passed`. A failure is fixed, or shown to fail on `main` too and listed in the
 evidence doc as unverified: under an `## Unverified` heading that names the
 browser suite, or on a line that says unverified and gives the number failed.
-The word elsewhere in the doc does not list them. A project with no browser
+The word elsewhere in the doc does not list them. A test that did not run is
+counted as a failure is: a failure in a spec whose tests run in order leaves
+the ones after it unrun, the suite counts them apart (`9 did not run`), and the
+line carries that number too. Above nought, they are listed by their own
+number and words (`9 did not run`, or `left 9 unrun`), on a line that says
+unverified or under the `## Unverified` heading: listing the failures does
+not list them. A line from
+`pnpm e2e:all` without the number has been cut, and is refused. A project with no browser
 suite writes `no browser suite` in the evidence doc instead, and only when it
 has no totals line: beside one, the totals line is what counts. `phase <slug>
 7 done` refuses an evidence doc with neither, and a totals line that names no
-commit, says 0 passed, or carries failures not listed, each with its own
-sentence: the instruction alone was skipped.
+commit, says 0 passed, or carries failures or tests that did not run that are
+not listed, each with its own sentence: the instruction alone was skipped.
+
+A run may run only the parts of the suite that hold the browser tests its
+change touches, when the whole suite runs in CI on its pull request (in
+alydash, `pnpm e2e:all --parts-of <spec files>`); the line then says which
+parts ran, and the evidence doc says the whole suite is CI's. A run whose pull
+request CI does not run the whole suite on runs all of it.
 
 ### The failure this exists to catch
 
@@ -252,6 +270,19 @@ Behaviour, so none of it is a surprise:
   is the thing it exists to stop. It still cannot hold the gate open: closing a
   phase is a different command. **Close the phase and record the failure rather
   than claiming the board shows what it does not.**
+- **Whatever came of it is on the run's page at once.** One run-log line under
+  Gate 7, sent to the desk as it is written: "Gate 7 posted its evidence to the
+  board: ..." or "Gate 7 could not post its evidence to the board: ..." with
+  what the desk or the poster said. A desk address the token may not be sent
+  to, and a poster that did not start, are the second line too.
+- **Nothing to show is said, not skipped.** When this gate has no criterion it
+  can show (nothing on a screen, or every criterion is the person's to judge),
+  run `evidence <slug> --nothing "<why>"`. It posts nothing and writes the
+  reason on the run log.
+- **The gate waits for one of the three.** With a poster in the repository and
+  a desk credential for the run, `phase <slug> 7 done` refuses to close until
+  the run log says what came of the evidence. A missing plan file is none of
+  them. With no poster, or no credential, the gate closes as it always has.
 - The credential is never printed, in any spelling, by this or by the poster.
 
 **Record the result** once the evidence doc carries it: the plain line first, since the
