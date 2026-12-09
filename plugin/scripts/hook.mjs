@@ -76,7 +76,7 @@
 // runner sends the beat that closes it. A session that ended at a pipeline
 // hold ends its run as it always did.
 //
-// ALYDAS-752, S3 follow-up. The same at SessionEnd for a session whose job
+// ALYDAS-752, S3 follow-up. The same at SessionEnd for a session whose runner
 // said its last step follows (ALYDASH_RUN_WRAP_UP=1, which a sandbox machine
 // sets and the laptop worker never does): no ended beat, and the state and the end
 // record kept, whatever the record says, a person's stop included. That step
@@ -470,8 +470,8 @@ function forgetSession(dataDir, sessionId) {
 // its run as it always did. A ledger that cannot be read is no hold, and the
 // runner, which reads it again, closes whatever the hook left open.
 //
-// ALYDAS-752, S3 follow-up. And whether the job's last step will close it:
-// the job said that step follows (lib/carry-on.mjs leftForWrapUp), which the
+// ALYDAS-752, S3 follow-up. And whether the run's last step will close it:
+// the runner said that step follows (lib/carry-on.mjs leftForWrapUp), which the
 // record need not agree to. Then a stopped run's state and end record stay
 // too, for that step to read the stop from.
 async function leftOpenAtEnd(record, state, sessionId, cwd, env) {

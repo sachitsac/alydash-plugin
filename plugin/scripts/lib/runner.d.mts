@@ -52,4 +52,3 @@ export type HoldOutcome = 'closed' | 'sent-back' | 'unanswered';
 export function holdOutcome(phase: unknown): HoldOutcome;
 export function lastDecision(events: ReadonlyArray<unknown> | null | undefined, n: number): string | null;
 export function answerPrompt(outcome: HoldOutcome, n: number, decision: string | null): string;
-export function outOfTime(n: number): string;

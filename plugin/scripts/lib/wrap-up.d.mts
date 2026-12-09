@@ -1,6 +1,6 @@
 // Types for wrap-up.mjs, so the TypeScript suites in tests/plugin can import it.
 
-// What the job's last step read before it acts.
+// What the run's last step read before it acts.
 export type WrapUpFacts = {
   // The branch to push to (`branchFor`).
   branch: string;

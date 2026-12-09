@@ -1,13 +1,13 @@
-// ALYDAS-752 and ALYDAS-753, S3. A run's last step (`runner.mjs wrap-up`, and
-// `wrapUp` on a sandbox machine), run whatever came before it.
+// ALYDAS-752 and ALYDAS-753, S3. A run's last step (runner.mjs `wrapUp`, on
+// a sandbox machine), run whatever came before it.
 // A session that committed and never pushed lost its commits with the
-// machine, and a session that delivered nothing ended the job green. These
+// machine, and a session that delivered nothing ended as if it had. These
 // are the step's rules; runner.mjs is the I/O.
 //
 //   push    whenever HEAD, or a local branch the session committed on and
 //           left, has a commit no branch of origin holds, whatever state the
 //           session ended in: a pushed branch loses nothing. Never forced,
-//           and never to the branch the job checked out.
+//           and never to origin's default branch.
 //   close   a run still open on the desk is closed after the push, so its
 //           closing beat says what origin now has. A run at a pipeline hold
 //           is left: a held run does not end.
@@ -34,9 +34,9 @@ function slug(value, max) {
 
 // The branch the run's commits are pushed to. The session's own, when HEAD is
 // on a branch that is not `main`, `master` or one of `defaults` (origin's
-// default branch and the branch the job checked out, as the caller knows
-// them). Otherwise, for a detached HEAD or a session that committed straight
-// onto the default branch, a name made here:
+// default branch, as the caller knows it). Otherwise, for a detached HEAD or
+// a session that committed straight onto the default branch, a name made
+// here:
 //
 //   alydash/<item>-<start>
 //
@@ -51,8 +51,8 @@ export function branchFor({ current, defaults = [], item, start } = {}) {
   return `alydash/${slug(item, ITEM_MAX) || 'run'}${id === '' ? '' : `-${id}`}`;
 }
 
-// What the job is told of a pull request it could not ask GitHub about. The
-// job is not failed on a guess: the branch is on origin, so nothing is lost,
+// What the run is told of a pull request it could not ask GitHub about. The
+// run is not failed on a guess: the branch is on origin, so nothing is lost,
 // and the desk says what the run delivered.
 const NOT_KNOWN = 'GitHub could not be asked whether this run has a pull request';
 
@@ -105,7 +105,7 @@ export function wrapUpPlan(facts) {
         : facts.stopped === true
           ? [0, 'This run was stopped on the desk.']
           : facts.pullRequest === null && reached
-            ? [0, failed ? `${NOT_KNOWN}.` : `${NOT_KNOWN}, so the job is not failed for it.`]
+            ? [0, failed ? `${NOT_KNOWN}.` : `${NOT_KNOWN}, so the run is not failed for it.`]
             : [1, 'This run ended with no pull request.'];
   const close = facts.held !== true;
   // The run's last reply on the closing beat: the line carry gave up with;

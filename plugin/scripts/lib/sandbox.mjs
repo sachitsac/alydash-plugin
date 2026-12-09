@@ -438,7 +438,7 @@ const NEVER = [PICKED_UP, PICKUP_FAILED];
 //   - CLAUDE_CODE_OAUTH_TOKEN is named on the list handed on, so the
 //     session and every session resumed from it are given the sign-in;
 //   - ALYDASH_RUN_WRAP_UP=1, since the command pushes and then closes the
-//     run itself, as an Actions job's last step does;
+//     run itself, as its last step;
 //   - `shims` first on PATH, the folder of the plugin's own `gh`, which asks
 //     the desk for the hour's GitHub token each time it is run.
 //

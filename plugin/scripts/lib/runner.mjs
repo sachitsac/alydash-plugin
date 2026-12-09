@@ -313,9 +313,3 @@ export function answerPrompt(outcome, n, decision) {
   }
   return `The desk answered the hold on phase ${n}.${said}\n\nPhase ${n} is closed. Go on with the run.`;
 }
-
-// What the runner writes on the run's log when it stops waiting because its
-// time ran out (`carry --until`). The Ask is not answered for anyone, so it
-// stays open on the desk.
-export const outOfTime = (n) =>
-  `Phase ${n} was still waiting on the desk when this job ran out of time, so the runner stopped waiting. The question stays open on the desk.`;

@@ -192,7 +192,7 @@ export function carryOnPrompt(_record) {
 // ALYDASH_SEND_PROMPT says.
 //
 // F3 of the fix pass after Gate 8. With `afterStop`, a run a person stopped
-// has one too: its stop's ended beat went before the job's last step pushed,
+// has one too: its stop's ended beat went before the run's last step pushed,
 // with the facts of then, and this one says what origin has now. A run
 // turned away by the run cap, or with no run to name, still has none.
 //
