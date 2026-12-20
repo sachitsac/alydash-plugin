@@ -12,12 +12,15 @@ somebody had to move twice.
 
 Python 3.9+, stdlib only.
 """
+import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PIPELINE = os.path.join(HERE, "pipeline.py")
@@ -25,6 +28,32 @@ sys.path.insert(0, HERE)
 import pipeline  # noqa: E402
 
 from test_heartbeat import Listener, PROXY_VARIABLES, TOKEN_VARIABLE, URL_VARIABLE, WORK_ITEM_VARIABLE  # noqa: E402
+
+# ALYDAS-861, S13. Where a desk and its kept prices are found: the two
+# variables, the plugin's store, and the plugin's data folder. Taken out of
+# every case, in this process and in every pipeline.py it starts, so a suite
+# run inside a plugin session never prices by the machine's real desk file
+# and never writes one.
+CREDENTIALS_VARIABLE = "ALYDASH_CREDENTIALS"
+DATA_VARIABLE = "CLAUDE_PLUGIN_DATA"
+DESK_VARIABLES = (URL_VARIABLE, TOKEN_VARIABLE, CREDENTIALS_VARIABLE, DATA_VARIABLE)
+
+
+def desk_file_name(normalised):
+    """The kept prices' file name for a desk, worked out here from the
+    contract, not read back off pipeline.py: `prices-<SHA-256 hex>.json` of the
+    desk URL as `same_desk` compares it, written out by hand in each case."""
+    return "prices-" + hashlib.sha256(normalised.encode("utf-8")).hexdigest() + ".json"
+
+
+def write_desk_file(folder, desk, rows):
+    """A prices file as the plugin keeps it: `{desk, at, prices}`, mode 0600."""
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, desk_file_name(desk))
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"desk": desk, "at": "2026-12-12T00:00:00.000Z", "prices": rows}, f)
+    os.chmod(path, 0o600)
+    return path
 
 SESSION = "11111111-2222-3333-4444-555555555555"
 # Inside the phase window every test opens at 2026-01-01T00:00:00Z.
@@ -57,7 +86,10 @@ def cost_state(model_usage):
             "totalAPIDuration": 1000, "modelUsage": model_usage}
 
 
-class CostCase(unittest.TestCase):
+class CostFixtures(unittest.TestCase):
+    """The scratch projects folder and the helpers every cost case uses (S13:
+    shared with DeskPricesCase without running CostCase's cases twice)."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -67,6 +99,12 @@ class CostCase(unittest.TestCase):
         saved = pipeline.PROJECTS
         pipeline.PROJECTS = self.projects
         self.addCleanup(setattr, pipeline, "PROJECTS", saved)
+        # S13. No desk and no data folder unless a case names its own.
+        patched = mock.patch.dict(os.environ)
+        patched.start()
+        self.addCleanup(patched.stop)
+        for name in DESK_VARIABLES:
+            os.environ.pop(name, None)
 
     def write_transcript(self, lines):
         with open(os.path.join(self.project, SESSION + ".jsonl"), "w") as f:
@@ -80,14 +118,20 @@ class CostCase(unittest.TestCase):
             for line in lines:
                 f.write(json.dumps(line) + "\n")
 
-    def usage_of_one_phase(self):
-        """compute_usage over one closed phase that spans every fixture message."""
+    def usage_of_one_phase(self, desk=None):
+        """compute_usage over one closed phase that spans every fixture message.
+        S13: `desk` is the desk's price table, handed in; None reads the kept file."""
         run = {"phases": [{"n": 0, "name": "Frame"}]}
         events = [{"ts": PHASE_START, "session": SESSION, "phase": 0, "event": "start"},
                   {"ts": PHASE_END, "session": SESSION, "phase": 0, "event": "done"}]
-        pipeline.compute_usage(run, events)
+        if desk is None:
+            pipeline.compute_usage(run, events)
+        else:
+            pipeline.compute_usage(run, events, desk)
         return run
 
+
+class CostCase(CostFixtures):
     # ---------- the table, with no cost-state line ----------
 
     def test_a_transcript_with_no_cost_state_is_priced_from_the_table(self):
@@ -175,7 +219,7 @@ class CostCase(unittest.TestCase):
         home = os.path.join(self.tmp.name, "home")
         root = os.path.join(self.tmp.name, "docs")
         env = dict(os.environ)
-        for name in (URL_VARIABLE, TOKEN_VARIABLE, WORK_ITEM_VARIABLE) + PROXY_VARIABLES:
+        for name in DESK_VARIABLES + (WORK_ITEM_VARIABLE,) + PROXY_VARIABLES:
             env.pop(name, None)
         env.update({"HOME": home, "CLAUDE_CODE_SESSION_ID": SESSION})
 
@@ -215,7 +259,7 @@ class CostCase(unittest.TestCase):
         home = os.path.join(self.tmp.name, "home")
         root = os.path.join(self.tmp.name, "docs")
         env = dict(os.environ)
-        for name in (URL_VARIABLE, TOKEN_VARIABLE, WORK_ITEM_VARIABLE) + PROXY_VARIABLES:
+        for name in DESK_VARIABLES + (WORK_ITEM_VARIABLE,) + PROXY_VARIABLES:
             env.pop(name, None)
         env.update({"HOME": home, "CLAUDE_CODE_SESSION_ID": sessions[-1]})
 
@@ -491,6 +535,287 @@ class CostCase(unittest.TestCase):
         self.assertAlmostEqual(pipeline.price_message("claude-opus-5-5[1m]", usage(output=1_000_000)), 20.00)
         self.assertAlmostEqual(pipeline.price_message("claude-sonnet-5-20260101", usage(output=1_000_000)), 10.00)
         self.assertIsNone(pipeline.price_message("claude-mystery-9", usage(output=1_000_000)))
+
+
+# ---------- ALYDAS-861, S13: the desk's prices ----------
+#
+# A price set on the desk's Spend page reaches a pipeline run's beat through a
+# file the plugin's data folder keeps for that desk (S9's contract): a beat
+# asks `prices: true`, the reply's rows are kept, and the next count prices by
+# them. Precedence, whole: Claude Code's exact session total, then a session's
+# calibrated rate, then the desk's price, then `PRICES`, then unpriced.
+#
+# Every source gives its own figure for the one message these cases price,
+# 500,000 input and 100,000 output on claude-opus-5-5, so a wrong order cannot
+# pass by coincidence:
+#   PRICES          0.5 * 4 + 0.1 * 20            =   4.00
+#   the desk        0.5 * 6 + 0.1 * 30            =   6.00
+#   calibrated      $10 per 1,000,000 weighted    =  10.00
+#   the total       totalCostUSD                  = 270.84
+
+DESK_OPUS = [6.0, 7.5, 12.0, 0.6, 30.0]
+# A model PRICES does not list: 0.001 * 3 + 0.1 * 15 = 1.503.
+DESK_MYSTERY = [3.0, 3.75, 6.0, 0.3, 15.0]
+# A model the desk lists by its base only, for a dated id: 0.5 * 5 + 0.1 * 25 = 5.00.
+DESK_NEW = [5.0, 6.25, 10.0, 0.5, 25.0]
+
+
+def opus_message(mid="m1"):
+    return message("claude-opus-5-5", usage(input=500_000, output=100_000), mid)
+
+
+def opus_cost_state(**extra):
+    """$10 for 1,000,000 weighted tokens on opus, so the message above is $10.00 calibrated."""
+    return dict(cost_state({"claude-opus-5-5": {"inputTokens": 1_000_000, "outputTokens": 0,
+                                                 "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0,
+                                                 "costUSD": 10.0}}), **extra)
+
+
+class DeskPricesCase(CostFixtures):
+    """S13. CostCase's fixtures, and only these cases."""
+
+    def test_a_model_the_desk_prices_is_priced_by_the_desk_over_prices(self):
+        """A desk figure that differs from PRICES for a model both list wins: $6.00, not $4.00."""
+        self.write_transcript([opus_message()])
+        t = self.usage_of_one_phase(desk={"claude-opus-5-5": tuple(DESK_OPUS)})["telemetry"]
+        self.assertTrue(t["cost_known"], t.get("cost_note"))
+        self.assertAlmostEqual(t["cost_usd"], 6.00, places=2)
+        # And with no desk table, PRICES as before.
+        t = self.usage_of_one_phase(desk={})["telemetry"]
+        self.assertAlmostEqual(t["cost_usd"], 4.00, places=2)
+
+    def test_a_model_only_the_desk_prices_makes_the_run_s_cost_known(self):
+        """With no desk price claude-mystery-9 makes the cost unknown; with one it is known."""
+        self.write_transcript([message("claude-mystery-9", usage(input=1_000, output=100_000), "m1")])
+        t = self.usage_of_one_phase(desk={})["telemetry"]
+        self.assertFalse(t["cost_known"])
+        t = self.usage_of_one_phase(desk={"claude-mystery-9": tuple(DESK_MYSTERY)})["telemetry"]
+        self.assertTrue(t["cost_known"], t.get("cost_note"))
+        self.assertAlmostEqual(t["cost_usd"], 1.50, places=2)
+        self.assertIn("the desk's prices", t["cost_note"])
+
+    def test_claude_code_s_exact_session_total_still_wins_over_a_desk_price(self):
+        """The total is the bill: $270.84 exact, whatever the desk says opus costs."""
+        self.write_transcript([opus_message(), opus_cost_state(totalCostUSD=270.84)])
+        run = self.usage_of_one_phase(desk={"claude-opus-5-5": tuple(DESK_OPUS)})
+        self.assertEqual(pipeline.beat_cost(run), (270.84, True))
+
+    def test_a_session_s_calibrated_rate_still_wins_over_a_desk_price(self):
+        """A session with its cost line prices opus at its own rate, $10.00, not the desk's $6.00.
+        The line says a model's cost was unknown, so the total is not exact and the computed figure is sent."""
+        self.write_transcript([opus_message(), opus_cost_state(hasUnknownModelCost=True)])
+        run = self.usage_of_one_phase(desk={"claude-opus-5-5": tuple(DESK_OPUS)})
+        self.assertAlmostEqual(run["telemetry"]["cost_usd"], 10.00, places=2)
+        self.assertEqual(pipeline.beat_cost(run), (10.0, False))
+
+    def test_a_dated_id_only_the_desk_lists_is_keyed_alike_so_its_calibrated_rate_is_used(self):
+        """The desk lists `claude-new-7`; the cost line and the message both say
+        `claude-new-7-20260101`. `calibrate_rates` and `message_cost` must resolve
+        the dated id to one base, or the message misses its $10.00 calibrated
+        rate and is priced by the desk's $5.00."""
+        desk = {"claude-new-7": tuple(DESK_NEW)}
+        self.assertEqual(pipeline.base_model("claude-new-7-20260101", desk), "claude-new-7")
+        self.assertEqual(pipeline.base_model("claude-new-7-20260101"), "claude-new-7-20260101")
+        self.write_transcript([
+            message("claude-new-7-20260101", usage(input=500_000, output=100_000), "m1"),
+            cost_state({"claude-new-7-20260101": {"inputTokens": 1_000_000, "outputTokens": 0,
+                                                  "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0,
+                                                  "costUSD": 10.0}}),
+        ])
+        t = self.usage_of_one_phase(desk=desk)["telemetry"]
+        self.assertTrue(t["cost_known"], t.get("cost_note"))
+        self.assertAlmostEqual(t["cost_usd"], 10.00, places=2)
+
+    def test_price_message_reads_the_desk_then_prices(self):
+        """The desk's figure for a model it lists; PRICES for one it does not; None for one in neither."""
+        desk = {"claude-opus-5-5": tuple(DESK_OPUS)}
+        self.assertAlmostEqual(pipeline.price_message("claude-opus-5-5[1m]", usage(output=1_000_000), desk), 30.00)
+        self.assertAlmostEqual(pipeline.price_message("claude-sonnet-5", usage(output=1_000_000), desk), 10.00)
+        self.assertIsNone(pipeline.price_message("claude-mystery-9", usage(output=1_000_000), desk))
+        self.assertAlmostEqual(pipeline.message_cost("claude-opus-5-5", usage(output=1_000_000), {}, desk), 30.00)
+
+    # ---------- the kept file ----------
+
+    def point_at(self, folder, desk="https://desk.example"):
+        os.environ.update({URL_VARIABLE: desk, TOKEN_VARIABLE: "t0k3n", DATA_VARIABLE: folder})
+
+    def test_the_kept_file_for_the_run_s_desk_is_read(self):
+        folder = os.path.join(self.tmp.name, "data")
+        write_desk_file(folder, "https://desk.example", [{"model": "claude-opus-5-5", "figures": DESK_OPUS}])
+        self.point_at(folder)
+        self.assertEqual(pipeline.desk_prices(), {"claude-opus-5-5": tuple(DESK_OPUS)})
+        # And compute_usage reads it by itself.
+        self.write_transcript([opus_message()])
+        self.assertAlmostEqual(self.usage_of_one_phase()["telemetry"]["cost_usd"], 6.00, places=2)
+
+    def test_no_file_or_a_malformed_one_prices_by_prices_alone(self):
+        """Missing, not JSON, the wrong shape, a figure that is no price, or another desk's: `{}`, and $4.00."""
+        folder = os.path.join(self.tmp.name, "data")
+        self.point_at(folder)
+        self.write_transcript([opus_message()])
+        good = [{"model": "claude-opus-5-5", "figures": DESK_OPUS}]
+        path = os.path.join(folder, desk_file_name("https://desk.example"))
+        cases = {
+            "no file": None,
+            "not JSON": "{",
+            "a list": json.dumps([]),
+            "prices not a list": json.dumps({"desk": "https://desk.example", "prices": {"a": 1}}),
+            "four figures": json.dumps({"desk": "https://desk.example",
+                                        "prices": [{"model": "claude-opus-5-5", "figures": DESK_OPUS[:4]}]}),
+            "a negative figure": json.dumps({"desk": "https://desk.example",
+                                             "prices": [{"model": "claude-opus-5-5", "figures": [-1, 1, 1, 1, 1]}]}),
+            "NaN": '{"desk": "https://desk.example", "prices": [{"model": "claude-opus-5-5", '
+                   '"figures": [NaN, 1, 1, 1, 1]}]}',
+            "a true figure": json.dumps({"desk": "https://desk.example",
+                                         "prices": [{"model": "claude-opus-5-5", "figures": [True, 1, 1, 1, 1]}]}),
+            "a nameless row": json.dumps({"desk": "https://desk.example", "prices": [{"figures": DESK_OPUS}]}),
+            "another desk's": json.dumps({"desk": "https://other.example", "prices": good}),
+        }
+        os.makedirs(folder, exist_ok=True)
+        for name, text in cases.items():
+            with self.subTest(name):
+                if os.path.exists(path):
+                    os.remove(path)
+                if text is not None:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(text)
+                self.assertEqual(pipeline.desk_prices(), {})
+                self.assertAlmostEqual(self.usage_of_one_phase()["telemetry"]["cost_usd"], 4.00, places=2)
+
+    def test_with_no_desk_the_file_is_not_read(self):
+        """No token: no desk to price for, so even a file in the folder is not read."""
+        folder = os.path.join(self.tmp.name, "data")
+        write_desk_file(folder, "https://desk.example", [{"model": "claude-opus-5-5", "figures": DESK_OPUS}])
+        os.environ.update({URL_VARIABLE: "https://desk.example", DATA_VARIABLE: folder})
+        self.assertEqual(pipeline.desk_prices(), {})
+
+    def test_the_file_s_path_is_the_contract_s(self):
+        """`prices-<SHA-256 hex of the desk as same_desk compares it>.json` in the
+        folder of ALYDASH_CREDENTIALS, else CLAUDE_PLUGIN_DATA; absolute paths only."""
+        store = os.path.join(self.tmp.name, "store")
+        data = os.path.join(self.tmp.name, "plugin-data")
+        credentials = os.path.join(store, "credentials.json")
+        vectors = {
+            "https://desk.example": "https://desk.example",
+            "https://Desk.Example/": "https://desk.example",
+            "HTTPS://desk.example//": "https://desk.example",
+            "https://desk.example:443": "https://desk.example:443",
+            "https://desk.example/team/": "https://desk.example/team",
+            "http://alydash.localhost:3000": "http://alydash.localhost:3000",
+        }
+        for url, normalised in vectors.items():
+            with self.subTest(url):
+                self.assertEqual(pipeline.desk_prices_path(url, credentials, data),
+                                 os.path.join(store, desk_file_name(normalised)))
+        self.assertEqual(pipeline.desk_prices_path("https://desk.example", "", data),
+                         os.path.join(data, desk_file_name("https://desk.example")))
+        self.assertEqual(pipeline.desk_prices_path("https://desk.example", "store/credentials.json", data),
+                         os.path.join(data, desk_file_name("https://desk.example")))
+        self.assertIsNone(pipeline.desk_prices_path("https://desk.example", None, None))
+        self.assertIsNone(pipeline.desk_prices_path("https://desk.example", "", "plugin-data"))
+        # A URL that names no desk has no file: no scheme, a port that is no number or too large.
+        for url in ("desk.example", "https://desk.example:abc", "https://desk.example:70000"):
+            with self.subTest(url):
+                self.assertIsNone(pipeline.desk_prices_path(url, credentials, data))
+
+    def test_the_hash_is_s9_s_hash(self):
+        """S9's vectors, word for word from its report's "Prices file contract"
+        (pinned there in tests/plugin/usage.test.ts): key and SHA-256 hex."""
+        vectors = {
+            "https://alydash.vercel.app": ("https://alydash.vercel.app",
+                                           "18d7c995b2a5c92d33a19fd0b9f17626f6beddc5f2e3c4fb0566a3c2d2a610c4"),
+            "https://Alydash.Vercel.App/": ("https://alydash.vercel.app",
+                                            "18d7c995b2a5c92d33a19fd0b9f17626f6beddc5f2e3c4fb0566a3c2d2a610c4"),
+            "HTTPS://alydash.vercel.app:443//": ("https://alydash.vercel.app:443",
+                                                 "26d7325edb096894f31e9405a9d1345c5bd60216bdf4622cb1349d54d7095495"),
+            "http://desk.localhost:3000": ("http://desk.localhost:3000",
+                                           "7c1449574b63b48859f1cb0d070d1c3d9441c1697c0704a7ebb9e37165a7aee1"),
+            "http://user:pw@[::1]:8080/desk/?q=1#f": ("http://::1:8080/desk",
+                                                       "f0bf95b76bc18c88770ad873252c3fc712a456245366901f047cf7a0348309b8"),
+        }
+        for url, (key, digest) in vectors.items():
+            with self.subTest(url):
+                self.assertEqual(pipeline.desk_key(url), key)
+                self.assertEqual(pipeline.desk_prices_path(url, "", "/data"), f"/data/prices-{digest}.json")
+
+    def test_a_row_that_is_no_price_is_left_out_of_the_read_and_the_rest_read(self):
+        folder = os.path.join(self.tmp.name, "data")
+        write_desk_file(folder, "https://desk.example", [
+            {"model": "claude-opus-5-5", "figures": DESK_OPUS},
+            {"model": "claude-dear", "figures": [1000.01, 1, 1, 1, 1]},
+            {"model": "a name with spaces", "figures": [1, 1, 1, 1, 1]},
+            {"model": "claude-four", "figures": [1, 1, 1, 1]},
+        ])
+        self.point_at(folder)
+        self.assertEqual(pipeline.desk_prices(), {"claude-opus-5-5": tuple(DESK_OPUS)})
+
+    def test_the_shared_fixture_keeps_the_rows_the_desk_and_the_hook_keep(self):
+        """Gate 6 d1 and d9: desk_price_rows_fixture.json, which the desk repo
+        can run through the hook's rowsOf too. A figure of 1000 is kept and
+        1000.01 is not; Bedrock and Vertex names (`:`, `[`, `]`) are kept; a
+        trailing slash, a space or a row with no figures is not. The reply's
+        rows and the file's read keep the same set."""
+        with open(os.path.join(HERE, "desk_price_rows_fixture.json"), encoding="utf-8") as f:
+            fixture = json.load(f)
+        self.assertEqual(pipeline.desk_price_rows(fixture["rows"]), fixture["kept"])
+        folder = os.path.join(self.tmp.name, "data")
+        write_desk_file(folder, "https://desk.example", fixture["rows"])
+        self.point_at(folder)
+        self.assertEqual(pipeline.desk_prices(),
+                         {row["model"]: tuple(float(f) for f in row["figures"]) for row in fixture["kept"]})
+
+    # ---------- the criterion, end to end ----------
+
+    def two_beats(self, reply, extra):
+        """`phase 1 start` then `phase 1 done` of a scratch run whose phase 0
+        opened before the fixture's message, each a fresh pipeline.py, against
+        one listener answering `reply`. Answers the two bodies and the second
+        command's stderr."""
+        home = os.path.join(self.tmp.name, "home")
+        root = os.path.join(self.tmp.name, "docs")
+        env = dict(os.environ)
+        for name in DESK_VARIABLES + (WORK_ITEM_VARIABLE,) + PROXY_VARIABLES:
+            env.pop(name, None)
+        env.update({"HOME": home, "CLAUDE_CODE_SESSION_ID": SESSION})
+
+        def run_pipeline(*args, more=None):
+            out = subprocess.run([sys.executable, PIPELINE, "--root", root] + list(args),
+                                 capture_output=True, text=True, cwd=self.tmp.name, env={**env, **(more or {})})
+            self.assertEqual(out.returncode, 0, out.stderr)
+            return out
+
+        run_pipeline("init", "scratch", "--title", "Scratch", "--goal", "A scratch run.",
+                     "--branch", "s13", "--date", "2026-01-01")
+        with open(os.path.join(root, "boards", "2026-01-01-scratch.events.jsonl"), "a") as f:
+            f.write(json.dumps({"ts": PHASE_START, "session": SESSION, "phase": 0, "event": "start"}) + "\n")
+        with Listener(reply=reply) as desk:
+            more = {URL_VARIABLE: desk.url, TOKEN_VARIABLE: "t0k3n", **extra}
+            run_pipeline("phase", "scratch", "1", "start", more=more)
+            out = run_pipeline("phase", "scratch", "1", "done", "--force", "a scratch run", more=more)
+            bodies = desk.bodies()
+            url = desk.url
+        return bodies, out.stderr, url
+
+    def test_a_price_set_on_the_desk_prices_the_next_beat(self):
+        """The item's criterion for a pipeline run: a model Claude Code gives no
+        figure for and PRICES does not list sends no cost; the desk answers
+        with its price; the next beat, a fresh process, sends that price's
+        figure, marked not exact."""
+        self.write_transcript([message("claude-mystery-9", usage(input=1_000, output=100_000), "m1")])
+        store = os.path.join(self.tmp.name, "store")
+        os.makedirs(store)
+        reply = {"session": {"id": "s1"}, "prices": [{"model": "claude-mystery-9", "figures": DESK_MYSTERY}]}
+        (first, second), said, url = self.two_beats(
+            reply, {CREDENTIALS_VARIABLE: os.path.join(store, "credentials.json")})
+        self.assertIs(first["prices"], True)
+        self.assertNotIn("costUsd", first)
+        self.assertEqual(first["tokens"], 101_000)
+        self.assertIs(second["prices"], True)
+        self.assertAlmostEqual(second["costUsd"], 1.50, places=2)
+        self.assertIs(second["costExact"], False)
+        kept = os.path.join(store, desk_file_name(url))
+        self.assertEqual(stat.S_IMODE(os.stat(kept).st_mode), 0o600)
+        self.assertNotIn("prices", said)
 
 
 if __name__ == "__main__":

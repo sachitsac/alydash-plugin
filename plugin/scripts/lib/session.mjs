@@ -33,6 +33,10 @@
 // server (`raise_ask`, under the MCP connection's own token) beats at once and
 // names the Ask in `heard`, until a beat lands, so the desk knows whose it is.
 //
+// ALYDAS-861, S9. Every beat but the ended one also says `prices: true`,
+// and the desk's reply carries its model prices, which hook.mjs keeps for
+// the count (lib/desk-prices.mjs).
+//
 // ALYDAS-263. Every beat but the ended one also says `idle`, true or false,
 // so the desk knows when the session went idle; the status line's last word
 // says the same to a person. No hook fires while a session waits, so the
@@ -575,6 +579,10 @@ function bodyBefore(state, branch, idle, link, ended) {
     // ALYDAS-263.
     body.idle = Boolean(idle);
     body.answers = true;
+    // ALYDAS-861, S9. And the desk's model prices, which hook.mjs keeps for
+    // the next count (lib/desk-prices.mjs). An older desk keeps the key and
+    // answers without them.
+    body.prices = true;
     if ((state.heard ?? []).length > 0) body.heard = state.heard.slice(0, HEARD_MAX);
   }
   return body;
@@ -801,6 +809,7 @@ export function decide(event, input, state, now, env = {}) {
   delete next.last.workItem;
   delete next.last.ended;
   delete next.last.answers;
+  delete next.last.prices;
   delete next.last.heard;
   delete next.last.idle;
   delete next.last.prompt;

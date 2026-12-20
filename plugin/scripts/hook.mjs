@@ -145,7 +145,8 @@ import {
   writeFacts,
 } from './lib/builders.mjs';
 import { gitFacts, lastReplyText, replyFingerprint, stopReplyText, transcriptHolds } from './lib/outcome.mjs';
-import { readUsage } from './lib/usage.mjs';
+import { readUsage, withDeskPrices } from './lib/usage.mjs';
+import { keepDeskPrices, pricesFolderOf, readDeskPrices } from './lib/desk-prices.mjs';
 import {
   WATCH_TICK_MS,
   isAlive,
@@ -773,9 +774,12 @@ async function hook(env) {
   }
   // The session's tokens and cost, from its transcript, in its own try: a
   // transcript that cannot be read costs the session its numbers and no more.
+  // ALYDAS-861, S9: priced by the desk's prices this laptop keeps for the
+  // entry's desk, with the plugin's own behind them; none kept is `PRICES`.
+  const pricesFolder = pricesFolderOf(env);
   let usage = null;
   try {
-    usage = readUsage(input.transcript_path, before?.sessionId === sessionId ? before.usage : null);
+    usage = readUsage(input.transcript_path, before?.sessionId === sessionId ? before.usage : null, withDeskPrices(readDeskPrices(pricesFolder, entry.desk)));
   } catch (error) {
     say(`could not read the session's usage: ${error instanceof Error ? error.message : 'unknown error'}`);
   }
@@ -884,6 +888,17 @@ async function hook(env) {
     // the token; a beat it takes is the token taken.
     if (reply?.status === 401 && switchedOffSentence(reply) === null) recordRevoke('revoked');
     else if (reply !== null && reply.status >= 200 && reply.status < 300) recordRevoke('live');
+    // ALYDAS-861, S9. The desk's prices, kept for the next hook's count. A
+    // reply without them (an older desk) leaves what was kept. In its own
+    // try: a file that cannot be written costs the next count its desk
+    // prices and nothing else.
+    if (reply !== null && reply.status >= 200 && reply.status < 300 && Array.isArray(reply.json?.prices)) {
+      try {
+        keepDeskPrices(pricesFolder, entry.desk, reply.json.prices);
+      } catch (error) {
+        say(`could not keep the desk's prices: ${error instanceof Error ? error.message : 'unknown error'}`);
+      }
+    }
   }
   // ALYDAS-808. A message the desk hands this session is shown with the
   // command that answers it, where a reply may be sent at all: the laptop

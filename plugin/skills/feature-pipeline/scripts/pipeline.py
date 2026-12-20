@@ -46,7 +46,7 @@ nothing either, and hold and wait exit 4 there.
 
 Python 3.9+, stdlib only.
 """
-import argparse, datetime as dt, glob, hashlib, json, os, posixpath, re, shlex, stat, subprocess, sys, time, unicodedata, urllib.error, urllib.parse, urllib.request
+import argparse, datetime as dt, glob, hashlib, json, os, posixpath, re, shlex, stat, subprocess, sys, tempfile, time, unicodedata, urllib.error, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(HERE, "..", "assets", "board.html")
@@ -1150,6 +1150,10 @@ def cmd_init(a):
     run["terms"] = {}
     # ALYDAS-173, S6. The run's short version, which `story` writes.
     run["story"] = {"happened": [], "stands": "", "needs_you": []}
+    # The run's own checkout, so a later run's sweep can remove it once merged.
+    here = worktree_table().get(real(repo_root())) if git_here("rev-parse", "--git-dir").returncode == 0 else None
+    run["worktrees"] = [] if here is None or here["main"] else [
+        {"path": real(repo_root()), "branch": here["branch"], "role": FEATURE_ROLE}]
     save(path, run)
     open(events_path(path), "a").close()
     refresh(path)
@@ -2171,13 +2175,19 @@ PRICES = {
     "claude-haiku-4-5-20251001": (1.00, 1.25, 2.00, 0.10, 5.00),
 }
 
-def base_model(model):
+def base_model(model, desk=None):
     """The id a price is listed under: `claude-opus-5-5[1m]` is `claude-opus-5-5`,
-    and a dated id is its base when the table lists the base but not the date."""
+    and a dated id is its base when the table lists the base but not the date.
+
+    ALYDAS-861, S13: "the table" is the desk's prices and `PRICES` together, so
+    every caller (`price_message`, `message_cost`, `calibrate_rates`) must hand
+    it the same `desk`, or a dated id whose base only the desk lists is keyed
+    two ways and misses its session's calibrated rate."""
+    desk = desk or {}
     m = re.sub(r"\[[^\]]*\]$", "", model or "")
-    if m not in PRICES:
+    if m not in PRICES and m not in desk:
         undated = re.sub(r"-\d{8}$", "", m)
-        if undated in PRICES:
+        if undated in PRICES or undated in desk:
             return undated
     return m
 
@@ -2190,22 +2200,188 @@ def split_writes(u):
     rest = max(0, (u.get("cache_creation_input_tokens", 0) or 0) - w5m - w1h)
     return w5m + rest, w1h
 
-def price_message(model, u):
-    """Dollars for one message from the table, or None when the model is not in it."""
-    p = PRICES.get(base_model(model))
+def price_message(model, u, desk=None):
+    """Dollars for one message from the table, or None when the model is not in it.
+
+    ALYDAS-861, S13: the desk's price for the model first (`desk`, as
+    `desk_prices` reads it), then `PRICES`."""
+    desk = desk or {}
+    base = base_model(model, desk)
+    p = desk.get(base) or PRICES.get(base)
     if p is None:
         return None
     w5m, w1h = split_writes(u)
     return (p[0] * u.get("input_tokens", 0) + p[1] * w5m + p[2] * w1h
             + p[3] * u.get("cache_read_input_tokens", 0) + p[4] * u.get("output_tokens", 0)) / 1_000_000
 
-def message_cost(model, u, rates):
+def message_cost(model, u, rates, desk=None):
     """One message, priced through exactly one source: the session's calibrated
-    rate for its base model when there is one, else the table, else None."""
-    base = base_model(model)
+    rate for its base model when there is one, else the desk's price, else
+    `PRICES`, else None. The calibrated rate is Claude Code's own bill for the
+    session, so it stays ahead of the desk (ALYDAS-861, S13)."""
+    base = base_model(model, desk)
     if base in rates:
         return rates[base] * weighted(u)
-    return price_message(model, u)
+    return price_message(model, u, desk)
+
+# ---------- ALYDAS-861, S13: the desk's prices ----------
+#
+# A price set on the desk's Spend page reaches a run's count through a file,
+# because each pipeline command is a fresh process: a beat asks `prices: true`
+# (`beat_body`), `heartbeat` keeps the reply's rows (`keep_desk_prices`), and
+# the next `compute_usage` reads them (`desk_prices`). The file is the alydash
+# plugin's, one per desk, fixed by ALYDAS-861 S9 so the hook and this script
+# read the same one:
+#
+#   <folder>/prices-<SHA-256 hex of the desk key>.json   mode 0600
+#   {"desk": "<url>", "at": "<ISO time>", "prices": [{"model": "...", "figures": [5 numbers]}]}
+#
+# The folder is the one the plugin's store lives in, ALYDASH_CREDENTIALS's,
+# else CLAUDE_PLUGIN_DATA (`dataDirOf` in the plugin's scripts/runner.mjs),
+# each only when it is an absolute path. The desk key is the URL as
+# `same_desk` compares it. Figures are dollars per million tokens in
+# `PRICES`' order. The desk keeps only the prices set on it, so `PRICES` stays
+# behind them for every model they do not name.
+
+DATA_VARIABLE = "CLAUDE_PLUGIN_DATA"
+DESK_PRICES_PREFIX = "prices-"
+# The most rows kept or read (S9's DESK_PRICES_MAX in the plugin's
+# lib/desk-prices.mjs). The desk answers only the prices set on Spend.
+DESK_PRICES_MAX = 200
+# The most a figure may be: MODEL_PRICE_MAX in packages/modules/runs/src/price-figures.ts.
+DESK_PRICE_FIGURE_MAX = 1000
+# A name a beat may send as unpriced, which is what a desk row is named by:
+# UNPRICED_NAME in the plugin's lib/usage.mjs, UNPRICED_MODEL on the desk.
+DESK_PRICE_MODEL = re.compile(r"[A-Za-z0-9._:\[\]-]{1,100}")
+
+def desk_key(url):
+    """The desk URL as `same_desk` compares it, as one string (S9's `deskKey`):
+    `<scheme>://<host>[:<port>]<path>`, scheme and host lower-cased, the host
+    without IPv6 brackets or a user, the port only when the URL gives one,
+    the path without its trailing slashes. None for a URL that names no desk:
+    no scheme, or a port that is not a number."""
+    try:
+        parts = urllib.parse.urlsplit(str(url if url is not None else "").strip())
+        port = parts.port
+    except ValueError:
+        return None
+    if not parts.scheme:
+        return None
+    shown = f":{port}" if port is not None else ""
+    return f"{parts.scheme.lower()}://{(parts.hostname or '').lower()}{shown}{parts.path.rstrip('/')}"
+
+def desk_prices_folder(store, data):
+    """The plugin's data folder: the folder of the store's path (`store`, the
+    ALYDASH_CREDENTIALS value `desk_credentials` reads, the one reader of it),
+    else `data` (CLAUDE_PLUGIN_DATA), each only when absolute; else None."""
+    store = (store or "").strip()
+    if store and os.path.isabs(store):
+        return os.path.dirname(store)
+    data = (data or "").strip()
+    return data if data and os.path.isabs(data) else None
+
+def desk_prices_path(url, store, data):
+    """Where the prices for the desk at `url` are kept, or None with no folder
+    known. Pure: the lead's `usage.test.ts` pin runs it through python3."""
+    folder = desk_prices_folder(store, data)
+    key = desk_key(url)
+    if folder is None or key is None:
+        return None
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    return os.path.join(folder, f"{DESK_PRICES_PREFIX}{digest}.json")
+
+def is_price_figure(value):
+    """A number from 0 to DESK_PRICE_FIGURE_MAX that is not a bool (`json.loads` takes NaN)."""
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and 0 <= value <= DESK_PRICE_FIGURE_MAX)
+
+def desk_price_rows(rows):
+    """The rows of a reply or the file that are prices, as S9's `rowsOf` keeps
+    them, or None when `rows` is not a list. A row whose name is not one a
+    beat may send, or whose figures are not five numbers from 0 to
+    DESK_PRICE_FIGURE_MAX, is left out and the rest are kept, at most
+    DESK_PRICES_MAX."""
+    if not isinstance(rows, list):
+        return None
+    kept = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        model, figures = row.get("model"), row.get("figures")
+        if not isinstance(model, str) or not DESK_PRICE_MODEL.fullmatch(model):
+            continue
+        if not isinstance(figures, list) or len(figures) != 5 or not all(is_price_figure(f) for f in figures):
+            continue
+        kept.append({"model": model, "figures": list(figures)})
+    return kept[:DESK_PRICES_MAX]
+
+def desk_price_table(rows):
+    """`{model: (five figures)}` of the rows `desk_price_rows` keeps; `{}` for none."""
+    return {row["model"]: tuple(float(f) for f in row["figures"]) for row in (desk_price_rows(rows) or [])}
+
+def desk_prices():
+    """The kept prices of the desk this run reports to, `{model: (five figures)}`.
+    `{}` with no desk, no folder, or a file that is missing, unreadable,
+    malformed or another desk's. Never raises: `cmd_usage` has no `except`."""
+    try:
+        target = desk_prices_target()
+        if target is None:
+            return {}
+        url, store = target
+        path = desk_prices_path(url, store, os.environ.get(DATA_VARIABLE))
+        if path is None:
+            return {}
+        with open(path, encoding="utf-8") as handle:
+            kept = json.load(handle)
+        if not isinstance(kept, dict) or desk_key(kept.get("desk")) != desk_key(url):
+            return {}
+        return desk_price_table(kept.get("prices"))
+    except Exception:
+        return {}
+
+def desk_prices_target():
+    """(url, store) for the desk this run reports to, as `desk_target` finds
+    it, with the store's path for the folder; None when it has no desk."""
+    url, token, beats, store = desk_credentials(with_store=True)
+    return (url, store) if url and token and beats else None
+
+def keep_desk_prices(url, raw):
+    """Keep a reply's `prices` for the desk at `url`. A reply without the key (a
+    desk from before S9) leaves the file as it was; a list replaces it, `[]`
+    too, keeping the rows `desk_price_rows` keeps. A `prices` that is not a
+    list, or a folder that cannot be written, is said in one stderr line and
+    nothing is kept. Never raises: the desk must never stop a phase
+    closing. The line never carries the token: it names only the fault."""
+    try:
+        reply = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+        if not isinstance(reply, dict) or "prices" not in reply:
+            return
+        store = desk_credentials(with_store=True)[3]
+        path = desk_prices_path(url, store, os.environ.get(DATA_VARIABLE))
+        if path is None:
+            return
+        rows = desk_price_rows(reply["prices"])
+        if rows is None:
+            raise ValueError("the reply's prices are not a list")
+        folder = os.path.dirname(path)
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        text = json.dumps({"desk": url, "at": now_iso(), "prices": rows}, ensure_ascii=False, indent=2) + "\n"
+        fd, temporary = tempfile.mkstemp(dir=folder, prefix=".prices-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, path)
+        except BaseException:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            raise
+    except Exception as e:
+        reason = e.strerror if isinstance(e, OSError) and e.strerror else str(e)
+        print(f"pipeline: the desk's prices were not kept: {printable(type(e).__name__ + ': ' + reason)}",
+              file=sys.stderr)
 
 def find_transcript(session):
     if not session:
@@ -2344,12 +2520,13 @@ def weighted(u):
     return (u.get("input_tokens", 0) + W_CACHE_WRITE * u.get("cache_creation_input_tokens", 0)
             + W_CACHE_READ * u.get("cache_read_input_tokens", 0) + W_OUTPUT * u.get("output_tokens", 0))
 
-def calibrate_rates(cost_state):
+def calibrate_rates(cost_state, desk=None):
     """Per-model $ per weighted token, from the session's own totals.
 
     Keyed by base id (S4): cost-state says `claude-opus-5-5[1m]` where the
     messages say `claude-opus-5-5`. Two keys with one base are pooled into one
-    rate, so no message can be priced by both."""
+    rate, so no message can be priced by both. ALYDAS-861, S13: the base is
+    found against the same desk table `message_cost` is handed."""
     cost, weight = {}, {}
     if not cost_state:
         return {}
@@ -2357,7 +2534,7 @@ def calibrate_rates(cost_state):
         w = (mu.get("inputTokens", 0) + W_CACHE_WRITE * mu.get("cacheCreationInputTokens", 0)
              + W_CACHE_READ * mu.get("cacheReadInputTokens", 0) + W_OUTPUT * mu.get("outputTokens", 0))
         if w > 0 and mu.get("costUSD"):
-            base = base_model(model)
+            base = base_model(model, desk)
             cost[base] = cost.get(base, 0) + mu["costUSD"]
             weight[base] = weight.get(base, 0) + w
     return {base: cost[base] / weight[base] for base in cost}
@@ -2368,7 +2545,11 @@ def add_usage(acc, u):
     acc["cache_read"] = acc.get("cache_read", 0) + u.get("cache_read_input_tokens", 0)
     acc["output"] = acc.get("output", 0) + u.get("output_tokens", 0)
 
-def compute_usage(run, events):
+def compute_usage(run, events, desk=None):
+    """ALYDAS-861, S13: `desk` is the desk's price table; None reads the kept
+    file once, and that one table goes to every pricing call below."""
+    if desk is None:
+        desk = desk_prices()
     # phase windows from events: start -> next terminal event for that phase (or now)
     windows = {}
     for ev in sorted(events, key=lambda e: e.get("ts", "")):
@@ -2389,7 +2570,7 @@ def compute_usage(run, events):
         sessions |= w["sessions"]
     sessions = sorted(s for s in sessions if s)
     data = {s: read_session(s) for s in sessions}
-    rates_by_session = {s: calibrate_rates(data[s][2]) for s in sessions}
+    rates_by_session = {s: calibrate_rates(data[s][2], desk) for s in sessions}
     now = dt.datetime.now(dt.timezone.utc)
     total = {"tokens": {}, "cost_usd": 0.0, "agents": 0, "wall_s": 0, "active_s": 0, "sessions": sessions,
              "api_s": None, "cost_known": False}
@@ -2414,7 +2595,7 @@ def compute_usage(run, events):
             for ts, model, u in msgs:
                 if start <= ts <= end:
                     add_usage(pt["tokens"], u)
-                    c = message_cost(model, u, rates)
+                    c = message_cost(model, u, rates, desk)
                     if c is None:
                         unpriced += 1; unpriced_models.add(model)
                     else:
@@ -2427,7 +2608,7 @@ def compute_usage(run, events):
                         "cache_creation_input_tokens": ag["usage"].get("cache_creation_input_tokens", 0),
                         "cache_read_input_tokens": ag["usage"].get("cache_read_input_tokens", 0),
                         "output_tokens": ag["usage"].get("output_tokens", 0)})
-                    costs = [message_cost(am, au, rates) for am, au in ag.get("messages", [])]
+                    costs = [message_cost(am, au, rates, desk) for am, au in ag.get("messages", [])]
                     ag_cost = sum(c for c in costs if c is not None)
                     pt["cost_usd"] += ag_cost
                     priced += sum(1 for c in costs if c is not None)
@@ -2474,7 +2655,7 @@ def compute_usage(run, events):
     total["cost_usd"] = round(total["cost_usd"], 2) if total["cost_known"] else None
     if total["cost_known"]:
         total["cost_note"] = ("priced per message: a session's own cost-state rate where it has one, "
-                              "else list prices of 2026-06-24")
+                              "else the desk's prices, else list prices of 2026-06-24")
     elif unpriced_models:
         total["cost_note"] = "no price for " + ", ".join(sorted(m or "an unnamed model" for m in unpriced_models))
     else:
@@ -4440,6 +4621,10 @@ def beat_body(run, n, event=None, ended=False):
     commit = commit_on_github()
     if commit:
         body["commit"] = commit
+    # ALYDAS-861, S13. Ask for the desk's model prices, which `heartbeat`
+    # keeps for the next count. A desk from before S9 keeps the unknown key
+    # and answers without them.
+    body["prices"] = True
     return body
 
 # ALYDAS-135. The desk's `LEDGER_BOUNDS` in packages/modules/runs/src/ledger-bounds.ts,
@@ -5306,8 +5491,10 @@ def stored_credential(path, pinned=""):
         return None
     return max(live, key=lambda found: found[0])[1:]
 
-def desk_credentials():
+def desk_credentials(with_store=False):
     """(url, token, beats) this run reports with, url or token "" when there is none.
+    ALYDAS-861, S13: with `with_store`, the store's path is a fourth part, for
+    the folder the desk's prices are kept in (`desk_prices_path`).
 
     The one reader of both variables and of the plugin's store: the heartbeat,
     the run link and the evidence poster all ask here. The token is never
@@ -5316,14 +5503,16 @@ def desk_credentials():
     variables carry no scopes, so a token there beats as it always has."""
     url = (os.environ.get(URL_VARIABLE) or "").strip()
     token = (os.environ.get(TOKEN_VARIABLE) or "").strip()
-    if token:
-        return url, token, True
     store = (os.environ.get(CREDENTIALS_VARIABLE) or "").strip()
-    # Gate 8, D1. A stored token goes to the desk it was minted on and no
-    # other, so an exported URL is handed to the store's reader, which then
-    # answers with an entry for that desk or with nothing.
-    stored = stored_credential(store, url) if store else None
-    return stored or (url, "", True)
+    if token:
+        found = (url, token, True)
+    else:
+        # Gate 8, D1. A stored token goes to the desk it was minted on and no
+        # other, so an exported URL is handed to the store's reader, which then
+        # answers with an entry for that desk or with nothing.
+        stored = stored_credential(store, url) if store else None
+        found = stored or (url, "", True)
+    return found + (store,) if with_store else found
 
 def same_desk(a, b):
     """Whether two desk URLs name one desk: scheme and host without regard to
@@ -5452,6 +5641,8 @@ def heartbeat(run, n, event=None, ended=False, status_word=None, path=None):
         say_not_taken(f"{type(e).__name__}: {e}", token)
         return None
     remember_run_id(run, path, run_id_of(raw))
+    # ALYDAS-861, S13. After the reply, in its own `try`: never raises.
+    keep_desk_prices(url, raw)
     global _desk_budget
     _desk_budget = session_budget_of(raw)
     return directive_of(raw)
@@ -6880,6 +7071,249 @@ def cmd_ready(a):
     print(said)
     sys.exit(READY_OPEN_EXIT)
 
+# ---------- a run removes the worktrees it made ----------
+#
+# A run makes worktrees for its waves, its reviewers and its desk checks, and
+# each one is about 2 GB. Nothing removed them, and 44 from two merged runs
+# filled the disk (2026-12-20). Rulings, Sachit, 2026-12-20:
+#
+# - Only a worktree the run recorded when it made it is ever removed: never one
+#   found by its name or by git history, since a parallel run's fresh worktree
+#   sits at an ancestor commit too.
+# - Removed only when its commit is in the target (the run's branch at Finish,
+#   origin's default branch at the next run's Phase 0), it has nothing
+#   uncommitted, it is not locked, no process works in it, it still has the
+#   branch it was recorded with, and it is neither the main checkout nor this
+#   one. Otherwise it stays, and the reason is printed.
+# - At Phase 0 a merged run's worktree may have that run's own board files
+#   discarded first, and nothing else. `git worktree remove` never gets --force.
+
+WORKTREE_ROLES = ("wave", "review", "desk")
+FEATURE_ROLE = "feature"
+SWEEP_FETCH_TIMEOUT_S = 60
+
+def real(path):
+    return os.path.realpath(os.path.abspath(path))
+
+def worktree_table():
+    """`git worktree list --porcelain`, as {real path: {head, branch, locked, main}}.
+    The first entry is the main checkout."""
+    out = git_here("worktree", "list", "--porcelain", errors="replace")
+    if out.returncode != 0:
+        die("git worktree list failed: " + out.stderr.strip())
+    table, entry = {}, None
+    for line in out.stdout.splitlines() + [""]:
+        if line.startswith("worktree "):
+            entry = {"head": "", "branch": "", "locked": False, "main": not table}
+            table[real(line[len("worktree "):])] = entry
+        elif entry is None:
+            continue
+        elif line.startswith("HEAD "):
+            entry["head"] = line[len("HEAD "):]
+        elif line.startswith("branch "):
+            entry["branch"] = line[len("branch "):].removeprefix("refs/heads/")
+        elif line == "locked" or line.startswith("locked "):
+            entry["locked"] = True
+    return table
+
+def working_folders():
+    """The working folder of every process on this machine, as real paths, or
+    None when they cannot be read: then nothing is removed."""
+    try:
+        out = subprocess.run(["lsof", "-w", "-d", "cwd", "-Fn"], capture_output=True, text=True,
+                             timeout=60, errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        out = None
+    if out is not None and out.stdout:
+        return {real(l[1:]) for l in out.stdout.splitlines() if l.startswith("n/")}
+    if os.path.isdir("/proc"):
+        found = set()
+        for pid in os.listdir("/proc"):
+            if pid.isdigit():
+                try:
+                    found.add(real(os.readlink(f"/proc/{pid}/cwd")))
+                except OSError:
+                    pass
+        return found
+    return None
+
+def inside(folder, path):
+    return folder == path or folder.startswith(path + os.sep)
+
+def uncommitted(path):
+    """The paths `git status` reports in a worktree, or None when it cannot say."""
+    try:
+        out = subprocess.run(["git", "-C", path, "status", "--porcelain", "-z", "--untracked-files=all"],
+                             capture_output=True, text=True, timeout=60, errors="replace",
+                             env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    entries, names = out.stdout.split("\0"), []
+    i = 0
+    while i < len(entries):
+        e = entries[i]
+        if len(e) > 3:
+            names.append((e[:2], e[3:]))
+            if e[0] in "RC":
+                i += 1  # a rename's old name follows; the new one is enough
+        i += 1
+    return names
+
+def board_files_of(run):
+    """The three files a run's board is kept in, relative to its checkout."""
+    stem = posixpath.join(run.get("root") or "docs/superpowers", "boards", f"{run['date']}-{run['slug']}")
+    return {stem + ".json", stem + ".html", stem + ".events.jsonl"}
+
+def is_ancestor(sha, target):
+    out = git_here("merge-base", "--is-ancestor", sha, target)
+    return out.returncode == 0
+
+def why_not_removed(entry, recorded, table, busy, target, may_discard=()):
+    """The reason a recorded worktree stays, or None when it can go. `may_discard`
+    is the set of changed files that do not count (a merged run's board files)."""
+    path = entry["path"]
+    here = table.get(path)
+    if here is None:
+        return "not a worktree of this repository"
+    if here["main"]:
+        return "it is the main checkout"
+    if inside(real(repo_root()), path):
+        return "it is the checkout this command runs in"
+    if here["locked"]:
+        return "it is locked"
+    if (recorded.get("branch") or "") != here["branch"]:
+        was = recorded.get("branch") or "a detached HEAD"
+        return f"it was recorded on {was} and now has {here['branch'] or 'a detached HEAD'}"
+    if busy is None:
+        return "could not read which folders processes work in"
+    if any(inside(folder, path) for folder in busy):
+        return "a process is working in it"
+    if not here["head"] or not is_ancestor(here["head"], target):
+        return f"its commit is not in {target}"
+    changed = uncommitted(path)
+    if changed is None:
+        return "git status could not be read"
+    left = [name for _, name in changed if name not in may_discard]
+    if left:
+        return f"{len(left)} uncommitted or untracked file{'s' if len(left) != 1 else ''}, e.g. {left[0]}"
+    return None
+
+def discard(path, changed):
+    """Put back a merged run's own board files before its worktree is removed:
+    tracked ones from the commit, untracked ones deleted."""
+    tracked = [name for code, name in changed if code != "??"]
+    if tracked:
+        subprocess.run(["git", "-C", path, "checkout", "--"] + tracked, capture_output=True, timeout=60)
+    for code, name in changed:
+        if code == "??":
+            try:
+                os.remove(os.path.join(path, name))
+            except OSError:
+                pass
+
+def remove_worktree(path):
+    """`git worktree remove`, never with --force. The branch is kept."""
+    out = git_here("worktree", "remove", path, timeout=300, errors="replace")
+    return None if out.returncode == 0 else (out.stderr.strip().splitlines() or ["git refused"])[-1]
+
+def recorded_worktrees(run):
+    return [w for w in run.get("worktrees") or [] if isinstance(w, dict) and w.get("path")]
+
+def tidy(run, target, table, busy, roles, board_files):
+    """Remove what may go from the run's recorded worktrees in `roles`. Prints
+    a line for each, answers (removed, kept)."""
+    removed, kept = [], []
+    for w in recorded_worktrees(run):
+        if w.get("role") not in roles:
+            continue
+        path = w["path"]
+        if not os.path.exists(path) and path not in table:
+            continue  # already gone
+        entry = {"path": path}
+        reason = why_not_removed(entry, w, table, busy, target, may_discard=board_files)
+        if reason is None:
+            changed = uncommitted(path) or []
+            if changed:
+                discard(path, changed)
+                if uncommitted(path):
+                    reason = "its board files could not be put back"
+        if reason is None:
+            reason = remove_worktree(path)
+        if reason is None:
+            removed.append(path)
+            print(f"removed {path}")
+        else:
+            kept.append((path, reason))
+            print(f"kept {path}: {reason}")
+    return removed, kept
+
+def cmd_worktree(a):
+    path = find_run(a.slug, a.root)
+    run = load(path)
+    run.setdefault("worktrees", [])
+    if a.action == "record":
+        if not a.path:
+            die("worktree record needs the worktree's path", 2)
+        where = real(a.path)
+        here = worktree_table().get(where)
+        if here is None:
+            die(f"{where} is not a worktree of this repository", 2)
+        if here["main"]:
+            die(f"{where} is the main checkout, which a run never records", 2)
+        run["worktrees"] = [w for w in recorded_worktrees(run) if w["path"] != where]
+        run["worktrees"].append({"path": where, "branch": here["branch"], "role": a.role})
+        log_event(path, current_phase(run), "worktree", f"recorded {a.role} worktree {where}")
+        save(path, run)
+        refresh(path)
+        print(f"recorded {where}")
+        return
+    if a.path:
+        die("worktree clean takes no path: it reads the run's own record", 2)
+    branch = run.get("branch") or ""
+    if not branch or git_here("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode != 0:
+        die(f"the run's branch {branch or '(none recorded)'} is not a branch here", 2)
+    removed, kept = tidy(run, f"refs/heads/{branch}", worktree_table(), working_folders(),
+                         WORKTREE_ROLES, frozenset())
+    note = f"removed {len(removed)} worktree{'s' if len(removed) != 1 else ''}, kept {len(kept)}"
+    log_event(path, current_phase(run), "worktree", note + "".join(f"; kept {p}: {r}" for p, r in kept))
+    save(path, run)
+    refresh(path)
+    print(note)
+
+def default_target():
+    """origin's default branch, fetched first so a merge made since counts."""
+    head = git_here("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
+    target = head.stdout.strip() if head.returncode == 0 and head.stdout.strip() else "origin/main"
+    name = target.split("/", 1)[1] if "/" in target else target
+    try:
+        fetched = git_here("fetch", "--quiet", "origin", name, timeout=SWEEP_FETCH_TIMEOUT_S)
+        if fetched.returncode != 0:
+            print(f"could not fetch {target}; going by the copy this machine has", file=sys.stderr)
+    except subprocess.TimeoutExpired:
+        print(f"fetching {target} took too long; going by the copy this machine has", file=sys.stderr)
+    return target
+
+def cmd_sweep(a):
+    """Phase 0: the runs on this checkout's boards that have reached the default
+    branch; remove the worktrees each recorded, its feature one included."""
+    target = default_target()
+    if git_here("rev-parse", "--verify", "--quiet", target).returncode != 0:
+        die(f"{target} is not known here", 2)
+    table, busy = worktree_table(), working_folders()
+    removed, kept = 0, 0
+    for board in sorted(glob.glob(os.path.join(a.root, "boards", "*.json"))):
+        try:
+            run = load(board)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(run, dict) or not recorded_worktrees(run) or "slug" not in run or "date" not in run:
+            continue
+        r, k = tidy(run, target, table, busy, WORKTREE_ROLES + (FEATURE_ROLE,), board_files_of(run))
+        removed, kept = removed + len(r), kept + len(k)
+    print(f"swept: removed {removed} worktree{'s' if removed != 1 else ''}, kept {kept}")
+
 # ---------- main ----------
 
 def main():
@@ -7009,6 +7443,13 @@ def main():
                                            help="an item's key, as on the Ships line; once for each key the pull request ships")
     s.add_argument("--pr", type=int, help="only this pull request's steps; its description is read too, with gh pr view")
     s.set_defaults(fn=cmd_ready)
+    s = sub.add_parser("worktree", help="record: a worktree this run made, so the run can remove it; clean: at Finish, "
+                       "remove the recorded ones whose commit is in the run's branch")
+    s.add_argument("slug"); s.add_argument("action", choices=("record", "clean")); s.add_argument("path", nargs="?")
+    s.add_argument("--role", choices=WORKTREE_ROLES, default="wave", help="what the worktree is for (default wave)")
+    s.set_defaults(fn=cmd_worktree)
+    s = sub.add_parser("sweep", help="Phase 0: remove the worktrees recorded by runs that have reached the default branch")
+    s.set_defaults(fn=cmd_sweep)
     s = sub.add_parser("status"); s.add_argument("slug"); s.add_argument("n", type=int, nargs="?"); s.set_defaults(fn=cmd_status)
     s = sub.add_parser("check"); s.add_argument("slug"); s.add_argument("n", type=int); s.set_defaults(fn=cmd_check)
 

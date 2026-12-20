@@ -50,6 +50,22 @@ python3 "$PIPE" init <slug> --title "<Name>" --goal "..." --budget 5   # what th
 python3 "$PIPE" set  <slug> budget 10                                  # before the first boundary: the desk takes the budget from the run's first beat only
 ```
 
+Worktrees are about 2 GB each, and a run removes the ones it made. `init`
+records the run's own checkout. Record every other worktree as you make it,
+and only recorded ones are ever removed:
+
+```
+python3 "$PIPE" sweep                                       # Phase 0, before init: remove the worktrees recorded by runs already on the default branch
+python3 "$PIPE" worktree <slug> record <path> --role wave   # each worktree you make: --role wave, review or desk
+python3 "$PIPE" worktree <slug> clean                       # Finish: remove the recorded ones whose commit is in the run's branch
+```
+
+One goes only when its commit is in the target, nothing in it is uncommitted,
+it is not locked, no process works in it and it still has the branch it was
+recorded with. Anything else stays, and the line names why. `sweep` may first
+put back a merged run's own board files, and nothing else. Git is never
+passed `--force`. Every branch is kept.
+
 At **every** phase boundary, and nowhere else:
 
 ```

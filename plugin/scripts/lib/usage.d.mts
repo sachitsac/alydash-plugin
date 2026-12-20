@@ -21,9 +21,12 @@ export const COST_MAX: number;
 export const UNPRICED_KEPT: number;
 export const UNPRICED_NAME: RegExp;
 
-export function baseModel(model: string | null | undefined): string;
-export function priceMessage(model: string | null | undefined, usage: unknown): number | null;
+// ALYDAS-861, S9. A price table: model to its five figures.
+export type PriceTable = Readonly<Record<string, readonly number[]>>;
+export function withDeskPrices(desk: Readonly<Record<string, readonly number[]>> | null | undefined): PriceTable;
+export function baseModel(model: string | null | undefined, prices?: PriceTable): string;
+export function priceMessage(model: string | null | undefined, usage: unknown, prices?: PriceTable): number | null;
 export function tokensOf(usage: unknown): number;
 export function restartUsage(usage: Usage | null | undefined): Usage;
-export function readUsage(transcriptPath: unknown, previous?: Usage | null): Usage;
+export function readUsage(transcriptPath: unknown, previous?: Usage | null, prices?: PriceTable): Usage;
 export function usageFigures(usage: Usage | null | undefined): { tokens: number; costUsd: number | null; unpriced?: string[] } | null;

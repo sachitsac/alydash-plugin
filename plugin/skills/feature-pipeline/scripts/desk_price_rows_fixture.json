@@ -1,0 +1,17 @@
+{
+  "about": "ALYDAS-861 S13, Gate 6 d1 and d9. One list of desk price rows and the rows a client keeps of it. The desk (UNPRICED_MODEL, MODEL_PRICE_MAX), the hook (rowsOf in lib/desk-prices.mjs) and pipeline.py (desk_price_rows) each keep exactly `kept`, in order.",
+  "rows": [
+    {"model": "claude-top", "figures": [1000, 0, 0, 0, 0]},
+    {"model": "claude-dear", "figures": [1000.01, 1, 1, 1, 1]},
+    {"model": "anthropic.claude-x-v1:0", "figures": [3, 3.75, 6, 0.3, 15]},
+    {"model": "claude-x[1m]", "figures": [6, 7.5, 12, 0.6, 22.5]},
+    {"model": "claude-x/", "figures": [1, 1, 1, 1, 1]},
+    {"model": "claude-unpriced-9", "figures": null},
+    {"model": "a name with spaces", "figures": [1, 1, 1, 1, 1]}
+  ],
+  "kept": [
+    {"model": "claude-top", "figures": [1000, 0, 0, 0, 0]},
+    {"model": "anthropic.claude-x-v1:0", "figures": [3, 3.75, 6, 0.3, 15]},
+    {"model": "claude-x[1m]", "figures": [6, 7.5, 12, 0.6, 22.5]}
+  ]
+}

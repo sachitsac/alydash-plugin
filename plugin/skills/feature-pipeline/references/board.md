@@ -183,10 +183,15 @@ message in that window plus every subagent that started in it; agent count
 and per-agent rows; cost. Cost is priced per message, main thread and
 subagents alike: at the session's own calibrated rate when its transcript has
 a cost line (matched by base model id, so `claude-opus-5-5[1m]` prices
-`claude-opus-5-5`), otherwise from the list prices in `PRICES` in
-`pipeline.py`, with 5-minute and 1-hour cache writes priced apart. A live
-session has no cost line yet, so this table is what gives a running phase a
-cost; update it when prices move. One message on a model in neither source
+`claude-opus-5-5`), otherwise from the price set on the desk's Spend page,
+otherwise from the list prices in `PRICES` in `pipeline.py`, with 5-minute
+and 1-hour cache writes priced apart. Every beat asks the desk for its prices
+(`prices: true`) and keeps the reply in the alydash plugin's data folder, one
+file per desk (`prices-<hash>.json`, mode 0600), which the next count reads;
+with no desk, or no data folder named by `ALYDASH_CREDENTIALS` or
+`CLAUDE_PLUGIN_DATA`, the table alone prices. A live
+session has no cost line yet, so these prices are what give a running phase a
+cost; update the table when prices move. One message on a model in no source
 makes the cost unknown (a dash, and no cost sent to the desk) rather than a
 smaller number. The transcripts do not carry every call Claude Code bills, so
 the priced total runs below the session's own figure (16 to 33 percent on

@@ -55,22 +55,37 @@ export const COST_MAX = 99_999_999;
 
 const count = (value) => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0);
 
-// The id a price is listed under: `claude-opus-5-5[1m]` is `claude-opus-5-5`,
-// and a dated id is its base when the table lists the base and not the date.
-export function baseModel(model) {
-  const plain = String(model ?? '').replace(/\[[^\]]*\]$/, '');
-  if (Object.hasOwn(PRICES, plain)) return plain;
-  const undated = plain.replace(/-\d{8}$/, '');
-  return Object.hasOwn(PRICES, undated) ? undated : plain;
+// ALYDAS-861, S9 (ruling deabb6c6). The table a count prices by: the desk's
+// prices (`readDeskPrices` in desk-prices.mjs, `{ model: figures }`) over
+// `PRICES`, a model the desk names taking the desk's figures and every other
+// model the plugin's own. Pure; `PRICES` itself does not change.
+export function withDeskPrices(desk) {
+  const table = Object.create(null);
+  for (const [model, figures] of Object.entries(PRICES)) table[model] = figures;
+  if (desk !== null && typeof desk === 'object') {
+    for (const model of Object.keys(desk)) table[model] = desk[model];
+  }
+  return Object.freeze(table);
 }
 
-// Dollars for one message at list prices, or null for a model the table does
-// not list. A cache write with no split, or the part its split does not
-// account for, is priced as kept 5 minutes.
-export function priceMessage(model, usage) {
-  const base = baseModel(model);
-  if (!Object.hasOwn(PRICES, base)) return null;
-  const price = PRICES[base];
+// The id a price is listed under: `claude-opus-5-5[1m]` is `claude-opus-5-5`,
+// and a dated id is its base when the table lists the base and not the date.
+// S9: in the table the count prices by, the desk's and `PRICES` both.
+export function baseModel(model, prices = PRICES) {
+  const plain = String(model ?? '').replace(/\[[^\]]*\]$/, '');
+  if (Object.hasOwn(prices, plain)) return plain;
+  const undated = plain.replace(/-\d{8}$/, '');
+  return Object.hasOwn(prices, undated) ? undated : plain;
+}
+
+// Dollars for one message at the table's prices (list prices, or the desk's
+// over them), or null for a model the table does not list. A cache write
+// with no split, or the part its split does not account for, is priced as
+// kept 5 minutes.
+export function priceMessage(model, usage, prices = PRICES) {
+  const base = baseModel(model, prices);
+  if (!Object.hasOwn(prices, base)) return null;
+  const price = prices[base];
   const split = usage?.cache_creation !== null && typeof usage?.cache_creation === 'object' ? usage.cache_creation : {};
   const hour = count(split.ephemeral_1h_input_tokens);
   const minutes = count(split.ephemeral_5m_input_tokens);
@@ -132,8 +147,8 @@ function unpricedOf(list) {
 
 // One model the table could not price, named newest: moved to the end when
 // it is named already, and the oldest let go past UNPRICED_KEPT.
-function nameUnpriced(sums, model) {
-  const name = baseModel(model);
+function nameUnpriced(sums, model, prices) {
+  const name = baseModel(model, prices);
   if (!UNPRICED_NAME.test(name)) return;
   const at = sums.unpriced.indexOf(name);
   if (at !== -1) sums.unpriced.splice(at, 1);
@@ -143,7 +158,7 @@ function nameUnpriced(sums, model) {
 
 // One transcript line's spend, added to `sums`, unless its message was
 // counted already. `ids` is the file's remembered ids, newest last.
-function addLine(text, sums, ids) {
+function addLine(text, sums, ids, prices) {
   // Most lines are not an answer from the model, and are never parsed.
   if (!text.includes('"usage"')) return;
   let line;
@@ -165,19 +180,19 @@ function addLine(text, sums, ids) {
     if (ids.length > IDS_KEPT) ids.shift();
   }
   sums.tokens += tokens;
-  const cost = priceMessage(message.model, usage);
+  const cost = priceMessage(message.model, usage, prices);
   if (cost !== null) {
     sums.costUsd += cost;
     sums.priced += 1;
   } else {
-    nameUnpriced(sums, message.model);
+    nameUnpriced(sums, message.model, prices);
   }
 }
 
 // Reads what `path` gained since `place` (`{ at, ids }`) into `sums`, whole
 // lines only, and answers the new place. A file that is not there, or shrank,
 // is left where it was.
-function readFrom(path, place, sums) {
+function readFrom(path, place, sums, prices) {
   const from = Number.isInteger(place?.at) && place.at >= 0 ? place.at : 0;
   const ids = Array.isArray(place?.ids) ? place.ids.filter((id) => typeof id === 'string').slice(-IDS_KEPT) : [];
   let file;
@@ -195,7 +210,7 @@ function readFrom(path, place, sums) {
     // No whole line yet. A single line longer than the window is stepped
     // over, so the count is never stuck behind it.
     if (end === -1) return { at: read === READ_MAX_BYTES ? from + read : from, ids };
-    for (const text of buffer.toString('utf8', 0, end).split('\n')) addLine(text, sums, ids);
+    for (const text of buffer.toString('utf8', 0, end).split('\n')) addLine(text, sums, ids, prices);
     return { at: from + end + 1, ids };
   } finally {
     closeSync(file);
@@ -207,7 +222,10 @@ function readFrom(path, place, sums) {
 // `{ tokens, costUsd, priced, unpriced, files }`: every token, the dollars of
 // the messages that could be priced, how many those were, the models that
 // could not be (ALYDAS-697), and each file's place.
-export function readUsage(transcriptPath, previous) {
+// ALYDAS-861, S9: `prices` is the table the new lines are priced by
+// (`withDeskPrices`), `PRICES` when none is given. Only lines read now use
+// it: the sums already made stay as they were.
+export function readUsage(transcriptPath, previous, prices = PRICES) {
   const before = previous !== null && typeof previous === 'object' ? previous : EMPTY;
   const sums = {
     tokens: count(before.tokens),
@@ -218,7 +236,7 @@ export function readUsage(transcriptPath, previous) {
   const places = before.files !== null && typeof before.files === 'object' ? before.files : {};
   const files = {};
   if (typeof transcriptPath !== 'string' || !transcriptPath.endsWith('.jsonl')) return { ...sums, files: { ...places } };
-  files[''] = readFrom(transcriptPath, places[''], sums);
+  files[''] = readFrom(transcriptPath, places[''], sums, prices);
   const folder = join(transcriptPath.slice(0, -'.jsonl'.length), 'subagents');
   let names = [];
   try {
@@ -231,7 +249,7 @@ export function readUsage(transcriptPath, previous) {
   const followed = names.filter((name) => Object.hasOwn(places, name));
   const fresh = names.filter((name) => !Object.hasOwn(places, name));
   for (const name of [...followed, ...fresh].slice(0, SUBAGENTS_MAX)) {
-    files[name] = readFrom(join(folder, name), places[name], sums);
+    files[name] = readFrom(join(folder, name), places[name], sums, prices);
   }
   return { ...sums, files };
 }

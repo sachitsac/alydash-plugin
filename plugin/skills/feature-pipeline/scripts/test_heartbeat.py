@@ -559,7 +559,9 @@ class ScratchRunCase(unittest.TestCase):
         # Gate 8 of ALYDAS-806: and the three `reply` reads, so a suite run inside
         # a session with the send switch off, or on a sandbox machine, is not
         # one where no reply leaves or a held value is starred out of a case.
-        for name in (URL_VARIABLE, TOKEN_VARIABLE, "ALYDASH_CREDENTIALS", WORK_ITEM_VARIABLE,
+        # ALYDAS-861, S13: and CLAUDE_PLUGIN_DATA, so a beat whose reply
+        # carries prices never writes into the real plugin's data folder.
+        for name in (URL_VARIABLE, TOKEN_VARIABLE, "ALYDASH_CREDENTIALS", "CLAUDE_PLUGIN_DATA", WORK_ITEM_VARIABLE,
                      "CLAUDE_CODE_SESSION_ID", "ALYDASH_SEND_PROMPT", "ALYDASH_RUNNER_ENV",
                      "CLAUDE_CODE_OAUTH_TOKEN") + PROXY_VARIABLES + RUN_VARIABLES:
             environment.pop(name, None)
@@ -9603,6 +9605,174 @@ class Gate7BrowserSuiteCase(ScratchRunCase):
         self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
         self.assertIn("evidence doc references no screenshot", out.stderr)
         self.assertNotIn("browser suite totals", out.stderr)
+
+
+# ---------- ALYDAS-861, S13: the desk's prices on a beat ----------
+#
+# Every beat asks `prices: true`. A reply carrying `prices` is kept whole in
+# the plugin's data folder, one file per desk (S9's contract): the folder of
+# ALYDASH_CREDENTIALS when it is set, else CLAUDE_PLUGIN_DATA. The next count,
+# a fresh process, prices by it (test_cost's DeskPricesCase). Nothing about it
+# can stop a phase closing.
+
+DESK_PRICE_ROWS = [{"model": "claude-mystery-9", "figures": [3.0, 3.75, 6.0, 0.3, 15.0]}]
+
+
+def kept_prices_name(desk_url):
+    """`prices-<SHA-256 hex>.json` of the listener's URL, which is already as
+    `same_desk` compares it (lower case, no trailing slash)."""
+    import hashlib
+    return "prices-" + hashlib.sha256(desk_url.encode("utf-8")).hexdigest() + ".json"
+
+
+def stat_mode(path):
+    import stat
+    return stat.S_IMODE(os.stat(path).st_mode)
+
+
+class DeskPricesBeatCase(ScratchRunCase):
+
+    def beat(self, desk, extra):
+        return self.run_pipeline("phase", "scratch", "0", "start",
+                                 env={URL_VARIABLE: desk.url, TOKEN_VARIABLE: "t0k3n", **extra})
+
+    def store_folder(self):
+        folder = os.path.join(self.tmp.name, "store")
+        os.makedirs(folder, exist_ok=True)
+        return folder, {"ALYDASH_CREDENTIALS": os.path.join(folder, "credentials.json")}
+
+    def test_a_beat_asks_for_prices_and_keeps_them_beside_the_credentials(self):
+        self.init_scratch()
+        folder, extra = self.store_folder()
+        with Listener(reply={"session": {"id": "s1"}, "prices": DESK_PRICE_ROWS}) as desk:
+            out = self.beat(desk, extra)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            [body] = desk.bodies()
+            url = desk.url
+        self.assertIs(body["prices"], True)
+        path = os.path.join(folder, kept_prices_name(url))
+        self.assertTrue(os.path.exists(path), os.listdir(folder))
+        self.assertEqual(stat_mode(path), 0o600)
+        with open(path, encoding="utf-8") as f:
+            kept = json.load(f)
+        self.assertEqual(kept["desk"], url)
+        self.assertEqual(kept["prices"], DESK_PRICE_ROWS)
+        self.assertIsInstance(kept["at"], str)
+        # Written through a rename: nothing else left in the folder.
+        self.assertEqual(os.listdir(folder), [os.path.basename(path)])
+        self.assertNotIn("prices", out.stderr)
+
+    def test_with_no_store_the_plugin_s_data_folder_is_used(self):
+        self.init_scratch()
+        folder = os.path.join(self.tmp.name, "plugin-data")
+        os.makedirs(folder)
+        with Listener(reply={"session": {"id": "s1"}, "prices": DESK_PRICE_ROWS}) as desk:
+            out = self.beat(desk, {"CLAUDE_PLUGIN_DATA": folder})
+            self.assertEqual(out.returncode, 0, out.stderr)
+            url = desk.url
+        self.assertEqual(os.listdir(folder), [kept_prices_name(url)])
+
+    def test_a_reply_without_prices_leaves_the_file_and_an_empty_list_empties_it(self):
+        """An old desk says nothing of prices: the file stays as it was. A desk
+        with no prices set says `[]`: a price taken off the desk stops counting."""
+        self.init_scratch()
+        folder, extra = self.store_folder()
+        with Listener(reply={"session": {"id": "s1"}, "prices": DESK_PRICE_ROWS}) as desk:
+            self.assertEqual(self.beat(desk, extra).returncode, 0)
+            path = os.path.join(folder, kept_prices_name(desk.url))
+            with open(path, "rb") as f:
+                before = f.read()
+            desk.server.reply = {"session": {"id": "s1"}}
+            out = self.beat(desk, extra)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), before)
+            desk.server.reply = {"session": {"id": "s1"}, "prices": []}
+            out = self.beat(desk, extra)
+            self.assertEqual(out.returncode, 0, out.stderr)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["prices"], [])
+
+    def test_a_prices_that_is_not_a_list_is_said_once_and_leaves_the_file(self):
+        self.init_scratch()
+        folder, extra = self.store_folder()
+        with Listener(reply={"session": {"id": "s1"}, "prices": DESK_PRICE_ROWS}) as desk:
+            self.assertEqual(self.beat(desk, extra).returncode, 0)
+            path = os.path.join(folder, kept_prices_name(desk.url))
+            with open(path, "rb") as f:
+                before = f.read()
+            for name, prices in {"a string": "nope", "an object": {"claude-mystery-9": [1, 1, 1, 1, 1]},
+                                 "null": None}.items():
+                with self.subTest(name):
+                    desk.server.reply = {"session": {"id": "s1"}, "prices": prices}
+                    out = self.beat(desk, extra)
+                    self.assertEqual(out.returncode, 0, out.stderr)
+                    said = [line for line in out.stderr.splitlines() if "prices" in line]
+                    self.assertEqual(len(said), 1, out.stderr)
+                    self.assertIn("the desk's prices were not kept", said[0])
+                    self.assertNotIn("t0k3n", out.stderr)
+                    with open(path, "rb") as f:
+                        self.assertEqual(f.read(), before)
+
+    def test_a_row_that_is_no_price_is_left_out_and_the_rest_kept(self):
+        """S9's rule: a row whose name a beat could not send, or whose figures
+        are not five numbers from 0 to 1,000, is dropped; the others are kept."""
+        self.init_scratch()
+        folder, extra = self.store_folder()
+        bad = [
+            {"model": "claude-four", "figures": [1, 1, 1, 1]},
+            {"model": "claude-negative", "figures": [-1, 1, 1, 1, 1]},
+            {"model": "claude-string", "figures": ["1", 1, 1, 1, 1]},
+            {"model": "claude-true", "figures": [True, 1, 1, 1, 1]},
+            {"model": "claude-dear", "figures": [1000.01, 1, 1, 1, 1]},
+            {"model": "a name with spaces", "figures": [1, 1, 1, 1, 1]},
+            {"figures": [1, 1, 1, 1, 1]},
+            "not a row",
+        ]
+        reply = {"session": {"id": "s1"}, "prices": bad[:3] + DESK_PRICE_ROWS + bad[3:]
+                 + [{"model": "claude-top", "figures": [1000, 0, 0, 0, 0]}]}
+        with Listener(reply=reply) as desk:
+            out = self.beat(desk, extra)
+            url = desk.url
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("prices", out.stderr)
+        with open(os.path.join(folder, kept_prices_name(url)), encoding="utf-8") as f:
+            kept = json.load(f)["prices"]
+        self.assertEqual(kept, DESK_PRICE_ROWS + [{"model": "claude-top", "figures": [1000, 0, 0, 0, 0]}])
+
+    def test_at_most_two_hundred_rows_are_kept(self):
+        self.init_scratch()
+        folder, extra = self.store_folder()
+        rows = [{"model": f"claude-m-{i}", "figures": [1, 1, 1, 1, 1]} for i in range(201)]
+        with Listener(reply={"session": {"id": "s1"}, "prices": rows}) as desk:
+            self.assertEqual(self.beat(desk, extra).returncode, 0)
+            url = desk.url
+        with open(os.path.join(folder, kept_prices_name(url)), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["prices"], rows[:200])
+
+    def test_an_unwritable_folder_does_not_stop_the_beat(self):
+        self.init_scratch()
+        folder, extra = self.store_folder()
+        os.chmod(folder, 0o500)
+        self.addCleanup(os.chmod, folder, 0o700)
+        with Listener(reply={"session": {"id": "s1"}, "prices": DESK_PRICE_ROWS}) as desk:
+            out = self.beat(desk, extra)
+            self.assertEqual(len(desk.requests), 1)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        said = [line for line in out.stderr.splitlines() if "prices" in line]
+        self.assertEqual(len(said), 1, out.stderr)
+        self.assertIn("the desk's prices were not kept", said[0])
+        self.assertEqual(os.listdir(folder), [])
+
+    def test_with_no_folder_known_nothing_is_kept_and_nothing_said(self):
+        self.init_scratch()
+        with Listener(reply={"session": {"id": "s1"}, "prices": DESK_PRICE_ROWS}) as desk:
+            out = self.beat(desk, {})
+            self.assertEqual(len(desk.requests), 1)
+            self.assertIs(desk.bodies()[0]["prices"], True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("prices", out.stderr)
+        self.assertEqual(sorted(os.listdir(self.tmp.name)), ["docs"])
 
 
 if __name__ == "__main__":

@@ -20,6 +20,10 @@ exists, show it to the person and ask whether to resume, review or replace it.
 After a context clear, an unexpected change in the checkout may be a
 background agent still working: look for one before reverting anything.
 
+Then run `sweep`: it removes the worktrees that earlier runs recorded, once
+those runs are on the default branch. Read the lines it prints. A kept
+worktree is left for the person, named with its reason.
+
 Before any design, write `specs/<date>-<slug>-goal.md`: what changes for a
 user, and **what observable evidence would prove it**, each item naming how
 it would be observed. Not "comparison view implemented" (a state of the
@@ -121,7 +125,9 @@ they have ruled. Board table: `Claim, Verdict, Carried into the slices`.
 
 ## §5 Dispatch
 
-One worktree per wave. Copy the implementer contract from
+One worktree per wave, made outside the repository and recorded as you make
+it (`worktree <slug> record <path> --role wave`; a reviewer's or a desk
+check's with `--role review` or `--role desk`). Copy the implementer contract from
 `dispatch-contracts.md` verbatim into every prompt, and `tdd.md`'s task
 report shape. Every prompt also carries, under a heading `What done looks
 like`, the criteria its slice closes, word for word from the item, so the
@@ -219,7 +225,9 @@ the same state": mutation misses the side doors through other commands.
 ## §9 Finish
 
 Finish the branch; do not commit, push, open or merge anything the user has
-not asked for. A merge to the default branch is often a deploy, and here a
+not asked for. Once the waves are merged into the run's branch, run
+`worktree <slug> clean`, and put each worktree it kept, with its reason, in
+the resume doc. A merge to the default branch is often a deploy, and here a
 migration too: never merge unattended, leave the pull request open, and when
 several are open write the order to land them in. Pushes cost the person CI
 minutes: prove the branch locally, then push once, and land a verified stack
