@@ -333,6 +333,19 @@ keys. With none connected, say so once and carry on in chat.
   when they approve it. Each line is a user story: who wants what and why in
   its description, then criteria a wrong implementation would fail, then the
   context. Do not create or edit items through the browser.
+  When the run had a prototype, send it with the proposal so the person
+  judges by looking: upload each screenshot with `upload_proposal_image`
+  (one image a call, PNG, JPEG or WebP, under 2 MB; at most six: Phase 2's
+  variant shots first, then Gate 7's), then pass
+  `prototype: { link, images: [{ image: <id>, caption }] }` to
+  `propose_items` or `propose_criteria`. The link is the run's page on the
+  desk (the block's `Board` line), which draws the variants page, or the
+  prototype's artifact address when it was published as one. Never a local
+  path, and never a GitHub link to an HTML file, which shows its source.
+  Every item the proposal files carries the link and screenshots, so keep
+  secrets out of both: no share token, password or key in the link, and no
+  token, key or private data on screen in a screenshot.
+  Approving puts the link and screenshots on every item the proposal made.
 - **The item's criteria are what done looks like.** Read them at Phase 0,
   plan each slice against the ones it closes, and put those in every
   builder's brief (`references/phases.md` §0, §3 and §5). Check the set as

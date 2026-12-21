@@ -86,6 +86,12 @@ State the method (URL, viewport, query, device), the date, and the raw
 numbers. Three readings minimum. Estimates are labelled estimates and carried
 to Phase 7 as a device step.
 
+Take a screenshot of each variant once it renders (1440 wide, and 390 when the
+phone layout is part of the question), committed as
+`<root>/measurements/<date>-<slug>-prototype-<variant>.png`. They are what a
+follow-up proposal sends with the prototype at Phase 9 and whenever the run
+proposes work, so the person sees the pictures on Needs you.
+
 ## The user picks
 
 Show the running thing, not a description. For a variants page, commit it and

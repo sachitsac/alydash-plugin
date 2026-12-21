@@ -250,7 +250,11 @@ for every key on the Ships line. It also reads the pull request's description
 (`gh pr view N`), so a before-merging step written there and not yet answered
 on the desk counts, read by the desk or not. It is ready only on exit 0; exit 3
 lists the before-merging steps still open, and exit 4 means the desk or the
-description could not be read. Board: `produced` for the resume doc and the
+description could not be read. When the run had a prototype, its follow-up
+proposal carries it: the screenshots uploaded with `upload_proposal_image` and
+the link to the run's desk page (or the prototype's artifact), passed as
+`prototype` (`SKILL.md` § Working with the desk, "Work is proposed"), with
+no secret in the link or on screen in a screenshot. Board: `produced` for the resume doc and the
 branch, `next` for the first thing the next session does, and the Deferred
 tab filled.
 
