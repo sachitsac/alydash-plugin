@@ -471,8 +471,13 @@ class CredentialsCase(unittest.TestCase):
         for node in ast.walk(tree):
             variable = ((isinstance(node, ast.Name) and node.id in names)
                         or (isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in values))
-            reader = isinstance(node, ast.Name) and node.id == "stored_credential"
+            # ALYDAS-1038: `stored_scopes` reads the same store, so it is a reader too,
+            # and so is `stored_entry` under both (Gate 6, K12), which only
+            # those two may call besides desk_credentials.
+            reader = isinstance(node, ast.Name) and node.id in ("stored_credential", "stored_scopes", "stored_entry")
             if not (variable or reader) or harmless(node):
+                continue
+            if reader and node.id == "stored_entry" and enclosing(node) in ("stored_credential", "stored_scopes"):
                 continue
             if enclosing(node) == "desk_credentials":
                 inside += variable
@@ -514,6 +519,8 @@ class CredentialsCase(unittest.TestCase):
             "os.getenv by the string": 'os.getenv("ALYDASH_SESSION_TOKEN")',
             "a name for the variable": "v = URL_VARIABLE",
             "the store read directly": 'stored_credential("x")',
+            "the store's entry read directly": 'stored_entry("x")',
+            "the store's scopes read directly": 'stored_scopes("x")',
         }.items():
             with self.subTest(name):
                 stray, _ = self.stray_mentions(source.replace(anchor, f"{anchor}    {line}\n"))

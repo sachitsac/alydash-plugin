@@ -90,6 +90,8 @@ PIPELINE_HOLD_INTERVAL=0.2 python3 "$PIPE" hold <slug> <n>    # tests only: beat
 python3 "$PIPE" wait  <slug>            # after exit 6 (over budget): beats until a person extends it (0) or ends the run (3); run in the background
 python3 "$PIPE" log   <slug> "<what happened>" --kind decision|escalated|dispatched|landed   # mid-phase
 python3 "$PIPE" reply <slug> <message-id> "<your answer>"   # answer a message from the desk; filed under it on the run's page
+python3 "$PIPE" propose <slug> --plan <file.json>   # a proposal with its screenshots, read from disk with the run's desk credential; prints each image id and the Ask id
+python3 "$PIPE" proposal <slug> <ask-id>   # that proposal read back (read_proposal reads only its own token's): state, lines, images
 ```
 
 Frame also writes `note <slug> 0 --backstory --fixed-means --wont-change`.
@@ -310,7 +312,10 @@ connected for this repository's app: their names end in `raise_ask`,
 `read_ask`, `propose_items`, `propose_criteria`, `read_proposal`, `read_item`,
 `write_note`, `tick_criterion` and `attach_evidence`. With several desk
 servers connected, use the one whose `list_items` answers with this app's item
-keys. With none connected, say so once and carry on in chat.
+keys. With none connected, say so once and carry on in chat. A desk tool the
+run expects that is missing from the session means the session's tool list is
+stale, not that the desk lacks it: ask the person to reconnect with `/mcp`
+and retry, and never conclude the tool does not exist.
 
 - **A ruling is an Ask.** Any stop that waits on the person, such as a claim
   Gate 4 could not confirm, a finding that blocks, or a question of scope, is
@@ -334,9 +339,27 @@ keys. With none connected, say so once and carry on in chat.
   its description, then criteria a wrong implementation would fail, then the
   context. Do not create or edit items through the browser.
   When the run had a prototype, send it with the proposal so the person
-  judges by looking: upload each screenshot with `upload_proposal_image`
-  (one image a call, PNG, JPEG or WebP, under 2 MB; at most six: Phase 2's
-  variant shots first, then Gate 7's), then pass
+  judges by looking. Screenshots go with
+  `python3 "$PIPE" propose <slug> --plan <file.json>`, which reads each file
+  from disk and sends it with the run's desk credential, so no image bytes
+  pass through a tool call. The plan file is the `propose_items` body with
+  each image named by its path:
+  `{"title": "...", "lines": [...], "prototype": {"link": "https://...", "images": [{"path": "shots/wide.png", "caption": "..."}]}}`.
+  Paths are read from the plan file's folder, unlike `evidence --plan`,
+  which reads them from the working directory; an absolute path works for
+  both. At most six images, PNG, JPEG or WebP, each up to 2,000,000 bytes:
+  Phase 2's variant shots first, then Gate 7's. A screenshot over 2 MB is
+  refused, so save it as JPEG or WebP, or capture the viewport only. The
+  local checks run before any upload, and the desk can still refuse the
+  proposal after the images are uploaded; those unused uploads are swept
+  within a day. It prints `image <id>  <path>` for each image, then
+  `proposal <ask-id>`, and names the run by its slug unless the plan names
+  one, or no run when the credential's desk has no runs. For a run that has
+  not reported to the desk, put `"run": null` in the plan. Read it back with `proposal <slug> <ask-id>`, not `read_proposal`,
+  which reads only the proposals its own token raised. If the command says
+  the credential lacks Propose items, ask the person to run
+  `/alydash:connect` again. `upload_proposal_image` is for an image of a few
+  KB only, since its bytes pass through the tool call; its id then goes in
   `prototype: { link, images: [{ image: <id>, caption }] }` to
   `propose_items` or `propose_criteria`. The link is the run's page on the
   desk (the block's `Board` line), which draws the variants page, or the

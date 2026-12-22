@@ -53,14 +53,19 @@ const DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
 // ALYDAS-127, S5 (the plan's P4). And Take work from the desk, first, as a
 // desk with the laptop runner composes the preset: what `/alydash:runner`
 // claims a start with.
+//
+// ALYDAS-1038 (ruling A on Ask 5ac29b27). And Propose items, last, outside
+// any preset: the pipeline's `propose` command uploads screenshots and raises
+// the proposal with the credential this stores.
 export const RUNNER_SCOPE = 'claim:RunStart';
-export const SCOPES = `${RUNNER_SCOPE} heartbeat:AgentSession raise:Ask read:WorkItem attach:Attachment tick:Criterion`;
+export const PROPOSE_SCOPE = 'propose:Proposal';
+export const SCOPES = `${RUNNER_SCOPE} heartbeat:AgentSession raise:Ask read:WorkItem attach:Attachment tick:Criterion ${PROPOSE_SCOPE}`;
 
 // ALYDAS-379, S1. A desk built without runs or without Work grants fewer than
-// the five, and refuses a request that names a scope it does not grant
+// SCOPES names, and refuses a request that names a scope it does not grant
 // (agent access's `unknownScopeRefusal`). So start reads the desk's
 // authorization server metadata (RFC 8414, at the address its §3.1 gives an
-// issuer of `<desk>/api/auth`) and asks for the five it lists, in SCOPES'
+// issuer of `<desk>/api/auth`) and asks for those of SCOPES it lists, in SCOPES'
 // order, and never for a scope the plugin does not use.
 const METADATA_PATH = '/.well-known/oauth-authorization-server/api/auth';
 const noneOffered = (desk) =>
@@ -70,10 +75,11 @@ const noneOffered = (desk) =>
 // five from before the laptop runner when the metadata cannot be read (a desk
 // from before, or one that cannot be reached), so the desk answers as it did
 // before this read. ALYDAS-127, S5 (amendment 10): never claim:RunStart
-// unlisted, which a desk from before the laptop runner would refuse.
+// unlisted, which a desk from before the laptop runner would refuse; nor,
+// since ALYDAS-1038, propose:Proposal, which such a desk may refuse too.
 async function scopesFor(desk, get) {
   const wanted = SCOPES.split(' ');
-  const before = wanted.filter((scope) => scope !== RUNNER_SCOPE);
+  const before = wanted.filter((scope) => scope !== RUNNER_SCOPE && scope !== PROPOSE_SCOPE);
   let answer;
   try {
     answer = await get(`${desk}${METADATA_PATH}`);

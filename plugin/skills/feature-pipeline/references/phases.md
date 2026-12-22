@@ -251,10 +251,20 @@ for every key on the Ships line. It also reads the pull request's description
 on the desk counts, read by the desk or not. It is ready only on exit 0; exit 3
 lists the before-merging steps still open, and exit 4 means the desk or the
 description could not be read. When the run had a prototype, its follow-up
-proposal carries it: the screenshots uploaded with `upload_proposal_image` and
-the link to the run's desk page (or the prototype's artifact), passed as
-`prototype` (`SKILL.md` § Working with the desk, "Work is proposed"), with
-no secret in the link or on screen in a screenshot. Board: `produced` for the resume doc and the
+proposal carries it: the screenshots and the link to the run's desk page (or
+the prototype's artifact), as `prototype`, sent with
+`python3 "$PIPE" propose <slug> --plan <file.json>`, which reads each image
+from disk by the path the plan file names, and
+read back with `python3 "$PIPE" proposal <slug> <ask-id>` (`SKILL.md` §
+Working with the desk, "Work is proposed"), with no secret in the link or on
+screen in a screenshot. Paths are read from the plan file's folder, unlike
+`evidence --plan`, which reads them from the working directory; an absolute
+path works for both. A screenshot over 2 MB is refused, so save it as JPEG or
+WebP, or capture the viewport only. The local checks run before any upload,
+and the desk can still refuse the proposal after the images are uploaded;
+those unused uploads are swept within a day. For a run that has not reported
+to the desk, put `"run": null` in the plan. `upload_proposal_image` is for an image of a few KB
+only, since its bytes pass through the tool call. Board: `produced` for the resume doc and the
 branch, `next` for the first thing the next session does, and the Deferred
 tab filled.
 

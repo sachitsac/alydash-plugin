@@ -27,6 +27,8 @@ the JSON and never hand-edited.
   pipeline.py hold   <slug> <n> [--question Q]    (phase n done through a person on the desk: blocked, asked, waits)
   pipeline.py status <slug> [n]                  (the boundary block to paste)
   pipeline.py check  <slug> <n>                  (artifact checks for closing phase n)
+  pipeline.py propose  <slug> --plan <file.json>   (a proposal and its screenshots, read from disk, with the run's desk credential)
+  pipeline.py proposal <slug> <ask-id>             (that proposal read back: its state, its lines, its images)
   pipeline.py ready  <slug> --item KEY [--item KEY ...] [--pr N]  (every Ships key; with --pr also its description via gh; no before-merging step open on the desk or written and unanswered: exit 0; 3 lists them; 4 unread; 2 no key)
 
 Every mutating command re-runs usage + render, so the board is always current.
@@ -46,7 +48,7 @@ nothing either, and hold and wait exit 4 there.
 
 Python 3.9+, stdlib only.
 """
-import argparse, datetime as dt, glob, hashlib, json, os, posixpath, re, shlex, stat, subprocess, sys, tempfile, time, unicodedata, urllib.error, urllib.parse, urllib.request
+import argparse, base64, datetime as dt, glob, hashlib, json, os, posixpath, re, shlex, stat, subprocess, sys, tempfile, time, unicodedata, urllib.error, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(HERE, "..", "assets", "board.html")
@@ -5339,6 +5341,7 @@ THIS_MACHINE = "127.0.0.1"
 #                 "appId": "...", "appName": "...",     the app it was minted for
 #                 "repo": "owner/name",                 the repository connect was run in, not the app's
 #                 "token": "...",                       the session token, never printed
+#                 "scopes": ["raise:Ask", ...],         what it may do; `propose` reads it (ALYDAS-1038)
 #                 "expiresAt": "2026-10-29T00:00:00.000Z"}]}
 #
 # `/alydash:connect` files the credential under the GitHub repository it was
@@ -5459,13 +5462,14 @@ def sends_heartbeat(entry):
         return True
     return HEARTBEAT_SCOPE in scopes
 
-def stored_credential(path, pinned=""):
-    """(desk, token, beats) of the store's live entry for this repository, or None.
+def stored_entry(path, pinned=""):
+    """The store's live entry for this repository (the plugin's dict), or None.
 
     C-2: with `pinned`, the desk an exported ALYDASH_URL names, only an entry
     for that same desk is looked at, so another desk's entry that expires
     later is not picked over it and then dropped for being the wrong desk.
-    ALYDAS-379, S5: `beats` is `sends_heartbeat` of the entry taken."""
+    ALYDAS-1038: `stored_credential` and `stored_scopes` both take the entry
+    from here, so the scopes read are the chosen token's."""
     try:
         with open(path, encoding="utf-8") as handle:
             entries = json.load(handle).get("entries")
@@ -5486,15 +5490,37 @@ def stored_credential(path, pinned=""):
             continue
         if (entry["repo"].strip().lower() == repo and isinstance(token, str) and token.strip()
                 and expires is not None and expires > now):
-            live.append((expires, desk, token.strip(), sends_heartbeat(entry)))
+            live.append((expires, entry))
     if not live:
         return None
-    return max(live, key=lambda found: found[0])[1:]
+    return max(live, key=lambda found: found[0])[1]
 
-def desk_credentials(with_store=False):
+def stored_credential(path, pinned=""):
+    """(desk, token, beats) of the store's live entry for this repository, or None.
+    ALYDAS-379, S5: `beats` is `sends_heartbeat` of the entry taken."""
+    entry = stored_entry(path, pinned)
+    if entry is None:
+        return None
+    desk = entry["desk"].strip() if isinstance(entry.get("desk"), str) else ""
+    return (desk, entry["token"].strip(), sends_heartbeat(entry))
+
+def stored_scopes(path, pinned=""):
+    """ALYDAS-1038. The scopes the live entry was given, or None when it lists
+    none (connect did not know them, or the store is not read): the plugin's
+    reading of `scopes`, as `sends_heartbeat` has it."""
+    entry = stored_entry(path, pinned)
+    scopes = entry.get("scopes") if entry else None
+    if not isinstance(scopes, list) or not all(isinstance(scope, str) for scope in scopes):
+        return None
+    return scopes
+
+def desk_credentials(with_store=False, with_scopes=False):
     """(url, token, beats) this run reports with, url or token "" when there is none.
     ALYDAS-861, S13: with `with_store`, the store's path is a fourth part, for
     the folder the desk's prices are kept in (`desk_prices_path`).
+    ALYDAS-1038: with `with_scopes`, the scopes of the stored entry taken are
+    the last part (`stored_scopes`), None for a token from the variables or an
+    entry that lists none.
 
     The one reader of both variables and of the plugin's store: the heartbeat,
     the run link and the evidence poster all ask here. The token is never
@@ -5504,6 +5530,7 @@ def desk_credentials(with_store=False):
     url = (os.environ.get(URL_VARIABLE) or "").strip()
     token = (os.environ.get(TOKEN_VARIABLE) or "").strip()
     store = (os.environ.get(CREDENTIALS_VARIABLE) or "").strip()
+    scopes = None
     if token:
         found = (url, token, True)
     else:
@@ -5512,7 +5539,11 @@ def desk_credentials(with_store=False):
         # answers with an entry for that desk or with nothing.
         stored = stored_credential(store, url) if store else None
         found = stored or (url, "", True)
-    return found + (store,) if with_store else found
+        if stored and with_scopes:
+            scopes = stored_scopes(store, url)
+    if with_store:
+        found += (store,)
+    return found + (scopes,) if with_scopes else found
 
 def same_desk(a, b):
     """Whether two desk URLs name one desk: scheme and host without regard to
@@ -6681,6 +6712,204 @@ def redacted(line, token):
             line = line.replace(rendering, "<token>")
     return line
 
+# ---------- ALYDAS-1038: a proposal's screenshots go from disk ----------
+#
+# `propose <slug> --plan <file.json>` reads a proposal in `propose_items`' own
+# shape, with each prototype image named by `path` (read against the plan
+# file's folder) instead of an uploaded id, and sends it with the run's desk
+# credential: each image to `POST /api/work/proposal-images` (`{data}` base64,
+# answered `{image: <id>}`), then the proposal to `POST /api/work/proposals`
+# naming them (answered `{recorded: true, ask: <id>}`). The bytes go from the
+# file to the desk, never through a tool call. Every check that can be made
+# here is made before anything is sent; the desk's own walls (structure, the
+# pixel cap, captions) come after, and an upload no proposal names is removed
+# by the desk within a day. `proposal <slug> <ask-id>` reads it back with the
+# same credential, since the session's read_proposal reads only the
+# proposals its own token raised. Neither beats, and neither prints the token
+# or the bytes.
+
+PROPOSAL_IMAGES_ROUTE = "/api/work/proposal-images"
+PROPOSALS_ROUTE = "/api/work/proposals"
+PROPOSE_SCOPE = "propose:Proposal"
+# The desk's walls (packages/modules/work/src): `ATTACHMENT_MAX_BYTES`
+# (attachments.ts) and `PROTOTYPE_IMAGES_MAX` (proposal-prototype.ts).
+PROPOSAL_IMAGE_MAX_BYTES = 2_000_000
+PROPOSAL_IMAGES_MAX = 6
+PROPOSE_TIMEOUT_S = 60
+CONNECT = "run /alydash:connect"
+
+def image_kind(head):
+    """PNG, JPEG or WebP by a file's first bytes, the desk's three, or None."""
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "PNG"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "JPEG"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "WebP"
+    return None
+
+def proposal_refusal(plan, base):
+    """(None, [(entry, path as written, bytes)]) for a plan this sends, or
+    (the sentence, []) for one it refuses before anything is sent."""
+    if not isinstance(plan, dict):
+        return "the plan is not a JSON object in propose_items' shape", []
+    prototype = plan.get("prototype")
+    if prototype is None:
+        return None, []
+    if not isinstance(prototype, dict):
+        return "the plan's prototype is not { link, images }", []
+    link = prototype.get("link")
+    if link is not None:
+        try:
+            parts = urllib.parse.urlsplit(link) if isinstance(link, str) else None
+        except ValueError:
+            parts = None
+        # Gate 6 fix pass: a host, not only a netloc (`https://:443/x` and
+        # `https://user@/x` have a netloc and no host).
+        if parts is None or parts.scheme.lower() != "https" or not parts.hostname:
+            return "the prototype's link must be a whole web address that starts with https://", []
+    images = prototype.get("images") or []
+    if not isinstance(images, list):
+        return "the prototype's images are not a list", []
+    if len(images) > PROPOSAL_IMAGES_MAX:
+        return f"the plan names {len(images)} images, and a proposal holds at most {PROPOSAL_IMAGES_MAX}", []
+    files = []
+    for n, entry in enumerate(images, 1):
+        written = entry.get("path") if isinstance(entry, dict) else None
+        if not isinstance(written, str) or not written.strip() or "image" in entry:
+            return (f"image {n} must name its file by path (and no uploaded image id): "
+                    f"this command uploads it"), []
+        where = os.path.join(base, written)
+        if not os.path.isfile(where):
+            return f"{written}: there is no file there (a path is read from the plan file's folder)", []
+        size = os.path.getsize(where)
+        if size > PROPOSAL_IMAGE_MAX_BYTES:
+            return f"{written} is {size:,} bytes, over the desk's {PROPOSAL_IMAGE_MAX_BYTES:,}", []
+        # Gate 8 (R2): a file that is there and cannot be read is a sentence too.
+        try:
+            with open(where, "rb") as handle:
+                data = handle.read()
+        except OSError as e:
+            return f"{written} could not be read ({type(e).__name__})", []
+        if image_kind(data[:12]) is None:
+            return f"{written} is not a PNG, JPEG or WebP image", []
+        files.append((entry, written, data))
+    return None, files
+
+def proposal_credential():
+    """(url, token, beats) for `propose` and `proposal`, or exit 2 saying what to do.
+    `beats` is `desk_credentials`' own: False for a stored entry whose desk has
+    no runs, where this run never reported.
+    A stored entry whose scopes lack Propose items is refused here, since the
+    desk would refuse it after the uploads; a token from the variables, or an
+    entry that lists no scopes, is the desk's to judge."""
+    url, token, beats, scopes = desk_credentials(with_scopes=True)
+    if not url or not token:
+        die(f"this run has no desk credential: {CONNECT} in this repository (or export {URL_VARIABLE} and "
+            f"{TOKEN_VARIABLE}); nothing was sent", 2)
+    if scopes is not None and PROPOSE_SCOPE not in scopes:
+        die(f"this repository's desk credential was not given Propose items ({PROPOSE_SCOPE}): "
+            f"{CONNECT} again to ask for it; nothing was sent", 2)
+    return url, token, beats
+
+def proposal_call(url, token, method, route, body, what, slug=None, run=None):
+    """One request with the run's credential; its answer read as JSON, or exit
+    2 with the desk's own sentence, the token taken out of every spelling.
+    Gate 8: for the proposal itself (`slug` given), a 409 that names the Ask
+    already raised says which and how to read it (W1), and a 404 for the run
+    it named says the run has not reported and how to raise it in none (R1)."""
+    try:
+        return json.loads(desk_request(url, token, method, route, body, timeout=PROPOSE_TIMEOUT_S) or b"{}")
+    except DeskUnsafe as e:
+        die(redacted(f"{what}: {e}", token), 2)
+    except urllib.error.HTTPError as e:
+        said = desk_said(e)
+        line = f"the desk refused {what} ({refusal_words(e, said)})"
+        if e.code == 403:
+            line += f"; the credential may lack Propose items: {CONNECT} again"
+        ask = said.get("ask")
+        if slug and e.code == 409 and isinstance(ask, str) and ask.strip():
+            line += f"; it is already raised as Ask {ask}: read it with `proposal {slug} {ask}`"
+        # The desk checks the run before anything else that answers 404, and
+        # its sentence for it is the one that names a run.
+        error = said.get("error")
+        if slug and run and e.code == 404 and isinstance(error, str) and re.search(r"\brun\b", error, re.I):
+            line += (f"; the run {run} has not reported to this desk: set \"run\": null in the plan "
+                     f"to raise the proposal in no run")
+        die(redacted(printable(line), token), 2)
+    except Exception as e:
+        die(redacted(printable(f"{what} did not reach the desk: {type(e).__name__}: {e}"), token), 2)
+
+def cmd_propose(a):
+    path = find_run(a.slug, a.root)
+    run = load(path)
+    try:
+        with open(a.plan, encoding="utf-8") as handle:
+            plan = json.load(handle)
+    except (OSError, ValueError) as e:
+        die(f"{a.plan}: the plan could not be read as JSON ({type(e).__name__}); nothing was sent", 2)
+    refusal, files = proposal_refusal(plan, os.path.dirname(os.path.abspath(a.plan)))
+    if refusal:
+        die(f"{refusal}; nothing was sent", 2)
+    url, token, beats = proposal_credential()
+
+    named = []
+    for entry, written, data in files:
+        answer = proposal_call(url, token, "POST", PROPOSAL_IMAGES_ROUTE,
+                               {"data": base64.b64encode(data).decode("ascii")},
+                               f"{written} (no proposal was sent)")
+        image = answer.get("image") if isinstance(answer, dict) else None
+        if not isinstance(image, str) or not image:
+            die(f"the desk's answer to {written} names no image; no proposal was sent", 2)
+        print(f"image {printable(image)}  {written}")
+        named.append({k: v for k, v in entry.items() if k != "path"} | {"image": image})
+
+    body = dict(plan)
+    if isinstance(plan.get("prototype"), dict):
+        body["prototype"] = dict(plan["prototype"], images=named)
+    # The run's slug, which is what it beats with and what the desk names a
+    # run by; a plan that names its own run, or none (null), keeps it. Gate 8
+    # (R1, W2): a credential that does not beat never reported this run, so
+    # the desk would refuse its slug after the uploads; it is raised in none.
+    if "run" not in body:
+        body["run"] = plain(run.get("slug"), "run") if beats else None
+    answer = proposal_call(url, token, "POST", PROPOSALS_ROUTE, body, "the proposal",
+                           slug=plain(run.get("slug"), "run"), run=body["run"])
+    ask = answer.get("ask") if isinstance(answer, dict) else None
+    if not isinstance(ask, str) or not ask:
+        die("the desk's answer to the proposal names no Ask", 2)
+    # The read-back must name the run it was raised in, so the ledger keeps it.
+    stored = load(path)
+    stored.setdefault("proposals", {})[ask] = {"run": body["run"]}
+    save(path, stored)
+    print(f"proposal {printable(ask)}")
+
+def cmd_proposal(a):
+    path = find_run(a.slug, a.root)
+    run = load(path)
+    raised = (run.get("proposals") or {}).get(a.ask)
+    in_run = raised["run"] if isinstance(raised, dict) and "run" in raised else plain(run.get("slug"), "run")
+    url, token, _ = proposal_credential()
+    query = {"ask": a.ask}
+    if in_run:
+        query["run"] = in_run
+    answer = proposal_call(url, token, "GET", f"{PROPOSALS_ROUTE}?{urllib.parse.urlencode(query)}", None,
+                           "the read")
+    proposal = answer.get("proposal") if isinstance(answer, dict) else None
+    if not isinstance(proposal, dict):
+        die("the desk's answer names no proposal", 2)
+    print(f"proposal {printable(proposal.get('ask') or a.ask)}  {printable(proposal.get('state'))}")
+    for line in proposal.get("lines") or []:
+        if isinstance(line, dict):
+            index = line.get("index")
+            number = index + 1 if isinstance(index, int) and not isinstance(index, bool) else "?"
+            print(f"line {number}  {printable(line.get('state'))}  {printable(line.get('key') or '-')}")
+    for image in ((proposal.get("prototype") or {}).get("images") or []):
+        if isinstance(image, dict):
+            caption = image.get("caption")
+            print(f"image {printable(image.get('id'))}  {image.get('byteSize')} bytes"
+                  + (f"  {printable(caption)}" if caption else ""))
+
 # ---------- ALYDAS-299, S5: the run checks the desk before it says ready ----------
 #
 # A pull request's by-hand steps are on the desk's Needs you (the sync raises
@@ -6720,13 +6949,19 @@ def open_before_steps(answer, pull_request=None):
             if step["when"] == "before" and step.get("answered") is not True
             and (pull_request is None or step["pullRequest"] == pull_request)]
 
-def refusal_words(e):
+def desk_said(e):
+    """A refusal's body read as a JSON object, or {}. The body reads once, so
+    a caller that wants more than `error` reads it here and hands it on."""
+    try:
+        said = json.loads(e.read().decode("utf-8", "replace"))
+    except Exception:
+        said = None
+    return said if isinstance(said, dict) else {}
+
+def refusal_words(e, said=None):
     """What the desk said when it refused, or the exception's own words."""
     if isinstance(e, urllib.error.HTTPError):
-        try:
-            said = json.loads(e.read().decode("utf-8", "replace")).get("error")
-        except Exception:
-            said = None
+        said = (desk_said(e) if said is None else said).get("error")
         return f"{e.code} {said}" if isinstance(said, str) and said.strip() else f"{e.code}"
     return f"{type(e).__name__}: {e}"
 
@@ -7424,6 +7659,15 @@ def main():
     s.add_argument("--plan", help="the plan file: which criteria this run showed, and with which screenshots")
     s.add_argument("--nothing", metavar="WHY", help="say this gate has nothing to post, and why (ALYDAS-833)")
     s.set_defaults(fn=cmd_evidence)
+    # ALYDAS-1038. A proposal and its screenshots from disk, and its read-back.
+    s = sub.add_parser("propose", help="raise a proposal with its screenshots, read from disk and sent with the run's "
+                                       "desk credential; prints each image's id and the proposal's Ask id")
+    s.add_argument("slug")
+    s.add_argument("--plan", required=True, help="the proposal in propose_items' shape, each prototype image named by "
+                                                 "path (read from the plan file's folder)")
+    s.set_defaults(fn=cmd_propose)
+    s = sub.add_parser("proposal", help="read back a proposal propose raised: its state, its lines and its images")
+    s.add_argument("slug"); s.add_argument("ask", help="the Ask id propose printed"); s.set_defaults(fn=cmd_proposal)
     # ALYDAS-175, S2. The run waits on the desk for a person's review of phase n.
     s = sub.add_parser("hold", help="close phase n through a person's review on the desk: raise the question, wait, read the answer")
     s.add_argument("slug"); s.add_argument("n", type=int)

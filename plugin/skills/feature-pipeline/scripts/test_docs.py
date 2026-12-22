@@ -1376,5 +1376,97 @@ class TestTheDocsTeachTheGate8Refusals(unittest.TestCase):
         self.assertIn("runs only while Phase 8 is running or held", self.flat(read("SKILL.md")))
 
 
+class TestTheDocsTeachScreenshotsFromDisk(unittest.TestCase):
+    """ALYDAS-1038, S4 (criteria 5 and 6). Screenshots go with a proposal
+    through `propose <slug> --plan`, which reads them from disk, and are read
+    back with `proposal`; `upload_proposal_image` is for small images only; a
+    desk tool missing from the session means reconnect with /mcp. Read as the
+    call, not the word: "propose" is already part of `propose_items`."""
+
+    flat = staticmethod(TestCaseIsSaidAsCapitalLetters.flat)
+
+    def phase_9(self):
+        found = re.search(r"^## §9 Finish\n(.*?)(?=^## |\Z)", read("references", "phases.md"), re.S | re.M)
+        self.assertIsNotNone(found, "phases.md has no '## §9 Finish'")
+        return found.group(1)
+
+    def test_skill_md_and_phase_9_name_the_command_for_screenshots(self):
+        for where, text in (("SKILL.md", read("SKILL.md")), ("phases.md §9", self.phase_9())):
+            with self.subTest(file=where):
+                self.assertRegex(text, r'propose <slug> --plan')
+                self.assertRegex(text, r'proposal <slug> <ask-id>')
+                flat = self.flat(text)
+                self.assertIn("upload_proposal_image", flat)
+                self.assertIn("a few kb", flat)
+
+    def test_skill_md_says_to_reconnect_with_mcp_and_never_that_the_tool_is_missing(self):
+        flat = self.flat(read("SKILL.md"))
+        self.assertIn("/mcp", flat)
+        self.assertIn("never conclude the tool does not exist", flat)
+
+    def work_is_proposed(self):
+        """SKILL.md's "Work is proposed" bullet alone, so the usage lines
+        cannot vouch for it (Gate 6, D1, D2)."""
+        desk = section(read("SKILL.md"), "Working with the desk")
+        self.assertIsNotNone(desk, "SKILL.md has no '## Working with the desk'")
+        found = [p for p in paragraphs(desk) if p.startswith("- **Work is proposed")]
+        self.assertEqual(len(found), 1, "SKILL.md's desk section has no one 'Work is proposed' bullet")
+        return found[0]
+
+    def test_the_work_is_proposed_bullet_names_both_commands_and_reads_back_with_proposal(self):
+        """Gate 6 (D1, D2): the guidance itself, not the usage lines."""
+        bullet = self.work_is_proposed()
+        self.assertIn('`python3 "$PIPE" propose <slug> --plan <file.json>`', bullet)
+        self.assertIn("Read it back with `proposal <slug> <ask-id>`, not `read_proposal`", bullet)
+        for sentence in sentences(bullet):
+            if "read_proposal" in sentence:
+                self.assertRegex(sentence, r"not `read_proposal`", sentence)
+
+    def test_upload_proposal_image_is_tied_to_a_few_kb_in_its_own_sentence(self):
+        """Gate 6 (D4): the sentence says the tool is for small images only,
+        in the bullet and in §9, so the words cannot stay while the meaning turns."""
+        for where, text in (("SKILL.md", self.work_is_proposed()), ("phases.md §9", self.phase_9())):
+            with self.subTest(file=where):
+                said = [self.flat(s) for s in sentences(text) if "`upload_proposal_image`" in s]
+                self.assertTrue(said, f"{where} never names upload_proposal_image")
+                self.assertTrue(any("`upload_proposal_image` is for an image of a few kb only" in s for s in said), said)
+                self.assertFalse(any("any screenshot" in s or "not only" in s for s in said), said)
+
+    def test_the_mcp_sentence_says_to_reconnect_and_retry(self):
+        """Gate 6 (D5): the one sentence that names /mcp says to reconnect and
+        retry, and never says not to."""
+        desk = section(read("SKILL.md"), "Working with the desk")
+        said = [self.flat(s) for s in sentences(desk) if "/mcp" in s]
+        self.assertEqual(len(said), 1, said)
+        self.assertIn("ask the person to reconnect with `/mcp` and retry", said[0])
+        self.assertIn("never conclude the tool does not exist", said[0])
+        self.assertNotRegex(said[0], r"\b(?:do not|don't|never) ask")
+
+    def test_neither_text_says_nothing_is_sent_before_the_checks_and_both_say_the_desk_can_refuse_after(self):
+        """Gate 8 (W5). The local checks run before any upload, but the desk
+        can still refuse the proposal after the images are up, and the desk
+        sweeps those uploads within a day. Said positively in both places, so
+        an empty or vague text cannot pass by saying nothing."""
+        for where, text in (("SKILL.md", self.work_is_proposed()), ("phases.md §9", self.phase_9())):
+            with self.subTest(file=where):
+                flat = self.flat(text)
+                self.assertNotRegex(flat, r"nothing is sent (?:until|before)")
+                self.assertIn("the local checks run before any upload", flat)
+                self.assertIn("the desk can still refuse the proposal after the images are uploaded", flat)
+                self.assertIn("swept within a day", flat)
+
+    def test_both_texts_say_where_paths_are_read_from_and_the_way_out_for_a_run_with_no_desk_run(self):
+        """Gate 8 (W3, W7, R1): the plan's folder unlike `evidence --plan`,
+        what to do with a shot over 2 MB, and `"run": null`."""
+        for where, text in (("SKILL.md", self.work_is_proposed()), ("phases.md §9", self.phase_9())):
+            with self.subTest(file=where):
+                flat = self.flat(text)
+                self.assertIn("`evidence --plan`", flat)
+                self.assertIn("working directory", flat)
+                self.assertIn("an absolute path works for both", flat)
+                self.assertIn("jpeg or webp", flat)
+                self.assertIn('`"run": null`', flat)
+
+
 if __name__ == "__main__":
     unittest.main()
