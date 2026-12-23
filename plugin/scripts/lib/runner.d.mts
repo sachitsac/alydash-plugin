@@ -18,7 +18,7 @@ export function runnerAlready(appName: string, desk: string): string;
 
 export type TakenStart = { id: string; kind: 'start' | 'resume'; prompt: string; item: string; budgetUsd: number | null; model: string | null };
 // ALYDAS-1029, S2: the model a Sandboxed session runs on when none is named.
-export const DEFAULT_MODEL: 'claude-opus-5-5';
+export const DEFAULT_MODEL: 'claude-opus-5-6';
 export function modelOr(value: unknown): string | null;
 
 export function holdsRunnerScope(entry: { scopes?: unknown } | null | undefined): boolean;

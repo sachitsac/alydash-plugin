@@ -41,6 +41,9 @@ export const PRICES = Object.freeze({
   'claude-opus-5': [5.0, 6.25, 10.0, 0.5, 25.0],
   'claude-sonnet-5-5': [2.0, 2.5, 4.0, 0.1, 10.0],
   'claude-haiku-5-5': [0.1, 0.125, 0.2, 0.01, 0.5],
+  // Opus 5.6 and Sonnet 5.6, from the same page (2026-12-23).
+  'claude-opus-5-6': [4.0, 5.0, 8.0, 0.2, 20.0],
+  'claude-sonnet-5-6': [2.0, 2.5, 4.0, 0.1, 10.0],
 });
 // ALYDAS-1029, S4 (S1's `LONG_PRICES`, Ask 6f1d0631: tiered). A model whose
 // price rises with a long prompt: [over, figures]. A message whose prompt

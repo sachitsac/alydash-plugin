@@ -2381,6 +2381,7 @@ W_CACHE_WRITE, W_CACHE_READ, W_OUTPUT = 1.25, 0.10, 5.0
 # price moves, update this table from the same source and note the new date.
 # ALYDAS-1029, S1: Fable 5.2, Opus 5, Sonnet 5.5 and Haiku 5.5 added from the
 # Claude platform docs' pricing page (about-claude/pricing), read 2026-12-21.
+# Opus 5.6 and Sonnet 5.6 added from the same page, read 2026-12-23.
 PRICES = {
     "claude-opus-5-5": (4.00, 5.00, 8.00, 0.20, 20.00),
     "claude-sonnet-5": (2.00, 2.50, 4.00, 0.20, 10.00),
@@ -2391,6 +2392,8 @@ PRICES = {
     "claude-opus-5": (5.00, 6.25, 10.00, 0.50, 25.00),
     "claude-sonnet-5-5": (2.00, 2.50, 4.00, 0.10, 10.00),
     "claude-haiku-5-5": (0.10, 0.125, 0.20, 0.01, 0.50),
+    "claude-opus-5-6": (4.00, 5.00, 8.00, 0.20, 20.00),
+    "claude-sonnet-5-6": (2.00, 2.50, 4.00, 0.10, 10.00),
 }
 # ALYDAS-1029, S1 (Ask 6f1d0631, tiered). A model whose price rises with a long
 # prompt: (over, prices). A message whose prompt (input, cache read and cache

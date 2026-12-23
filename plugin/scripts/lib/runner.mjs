@@ -88,7 +88,7 @@ export function repoKey(repo) {
 
 // ALYDAS-1029, S2 (design D1). The model a Sandboxed session runs on when
 // neither its start nor the machine's state file names one.
-export const DEFAULT_MODEL = 'claude-opus-5-5';
+export const DEFAULT_MODEL = 'claude-opus-5-6';
 
 // A model as given, trimmed, or null for none.
 export const modelOr = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
