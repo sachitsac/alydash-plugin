@@ -16,7 +16,7 @@ existing code, data, or config *already does*. Tells:
 - Any supplied copy string implying a state it attaches to
 
 **Rule each one.** Open the source. Verdict per `dispatch-contracts.md`. Append
-to the plan under `## Brief verification`.
+to the plan under `## Brief verification`. When subagents rule them: Every prompt sent here carries the advisor contract from `dispatch-contracts.md`, copied verbatim.
 
 **Prefer running to reading.** The cheapest verification is executing the thing:
 ten runs against a suspected flake, a throwaway probe test for any claim about
@@ -68,7 +68,8 @@ python3 "$PIPE" note <slug> 4 --plain "<how many claims held, in plain words, an
 **Mutation, not review.** For each new or modified guard: break the thing it
 claims to protect, run it, **observe red**, revert. Paste the failing output
 into the residuals doc in a fenced block; the ledger's check for closing Gate 6
-looks for it. If it stays green, the guard checks nothing.
+looks for it. If it stays green, the guard checks nothing. When subagents
+break them: Every prompt sent here carries the advisor contract from `dispatch-contracts.md`, copied verbatim.
 
 This shape is **not greppable.** Agents whose explicit task was hunting it have
 written fresh instances in the same hour. Only construction finds it.
@@ -320,7 +321,8 @@ intent itself was incomplete. Review is the only gate pointed outward.
 **Review the whole diff against the merge-base.** Not the last commit, not the
 files you happen to remember touching. Dispatch the reviewers this project
 mandates (its CLAUDE.md names them) alongside a correctness pass, in parallel,
-each given the diff and `goal.md`.
+each given the diff and `goal.md`. Every prompt sent here carries the advisor contract from `dispatch-contracts.md`, copied verbatim. The fix pass's
+helpers too.
 
 **On a run that touched a rendered surface, dispatch the UI reviewer beside
 them**, one for each screen, with the brief in `ui-gate.md` § Reviewing copied

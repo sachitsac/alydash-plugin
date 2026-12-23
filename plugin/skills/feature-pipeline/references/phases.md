@@ -76,7 +76,7 @@ python3 "$PIPE" note <slug> 0 --backstory "<why this run exists, in everyday ter
 Explore the design space; land on an approach and its rejected alternatives.
 Any optional domain skill goes here, before the design settles. Push reading
 into subagents: a design that needs twenty files read is a subagent report,
-not twenty Reads. A run that will change a screen writes or updates the jobs
+not twenty Reads. Every prompt sent here carries the advisor contract from `dispatch-contracts.md`, copied verbatim. A run that will change a screen writes or updates the jobs
 in that screen's file (`ui-gate/<screen>.json`, `ui-gate.md`) here, with the
 person: what they come to the screen to do, in rank order. Write
 `specs/<date>-<slug>-design.md`. Board: `decided`
@@ -128,8 +128,9 @@ they have ruled. A run started from the desk rules itself with
 
 One worktree per wave, made outside the repository and recorded as you make
 it (`worktree <slug> record <path> --role wave`; a reviewer's or a desk
-check's with `--role review` or `--role desk`). Copy the implementer contract from
-`dispatch-contracts.md` verbatim into every prompt, and `tdd.md`'s task
+check's with `--role review` or `--role desk`). Copy the implementer contract and the advisor contract
+from `dispatch-contracts.md` verbatim into every prompt (the advisor contract
+into every other subagent's prompt too), and `tdd.md`'s task
 report shape. Every prompt also carries, under a heading `What done looks
 like`, the criteria its slice closes, word for word from the item, so the
 builder has them while building and not only the reviewer afterwards. One slice per implementer, disjoint files, red pasted before
@@ -150,7 +151,7 @@ line to the user when a wave is dispatched, one when it lands.
 paste the output. Then two at once on the same surface. Start with the guards
 this wave wrote. Residuals become guards, each shown red first. Write
 `measurements/<date>-<slug>-residuals.md`. Board table: `Mutation, Result,
-Residual`.
+Residual`. Every prompt sent here carries the advisor contract from `dispatch-contracts.md`, copied verbatim.
 
 Two things reading does not find. Run the compound: change the thing and
 delete its assertion, which is what shows a guard that was never there. And
@@ -192,7 +193,7 @@ table is evidence about that database only.
 
 `gates.md` §4. Whole diff against the merge-base; the reviewers the project
 mandates plus a correctness pass, in parallel, each given the diff and the
-goal. Reproduce every finding with a control before ruling it blocks /
+goal. Every prompt sent here carries the advisor contract from `dispatch-contracts.md`, copied verbatim. The fix pass's helpers too. Reproduce every finding with a control before ruling it blocks /
 fix-now / defer by consequence. Fixes are new code: red first, then re-run
 Gate 6 over them. Where a finding invalidates earlier evidence, amend the
 evidence doc. Write `measurements/<date>-<slug>-review.md`, and beside it

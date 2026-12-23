@@ -91,7 +91,7 @@ export function deskUrl(env = process.env) {
 // came (the desk could not be reached, or did not answer in time) carry
 // `unanswered: true`, so a caller can tell them from a desk that answered.
 const unanswered = (message) => Object.assign(new Error(message), { unanswered: true });
-async function send(url, method, headers, body, timeoutMs) {
+async function answerTo(url, method, headers, body, timeoutMs) {
   const refusal = await deskRefusal(url);
   if (refusal !== null) throw new Error(refusal);
   const parsed = new URL(url);
@@ -99,9 +99,9 @@ async function send(url, method, headers, body, timeoutMs) {
   const unreachable = `could not reach the desk at ${parsed.origin}`;
   const redirected = 'the desk answered with a redirect, which is not followed';
   let status;
-  let text;
+  let bytes;
   if (parsed.protocol === 'http:' && underLocalhost(parsed.hostname)) {
-    ({ status, text } = await sendToThisMachine(parsed, method, headers, body, timeoutMs));
+    ({ status, bytes } = await sendToThisMachine(parsed, method, headers, body, timeoutMs));
     if (status >= 300 && status < 400) throw new Error(redirected);
   } else {
     let response;
@@ -125,11 +125,16 @@ async function send(url, method, headers, body, timeoutMs) {
       throw new Error(redirected);
     }
     status = response.status;
-    text = await response.text();
+    bytes = Buffer.from(await response.arrayBuffer());
   }
+  return { status, bytes };
+}
+
+async function send(url, method, headers, body, timeoutMs) {
+  const { status, bytes } = await answerTo(url, method, headers, body, timeoutMs);
   let json = null;
   try {
-    json = JSON.parse(text);
+    json = JSON.parse(new TextDecoder().decode(bytes));
   } catch {
     json = null;
   }
@@ -147,7 +152,7 @@ async function send(url, method, headers, body, timeoutMs) {
 // the caller refuses one. The timeout covers the connect and the whole body,
 // as fetch's signal does.
 //
-// The answer is `{ status, headers, text }`, the headers by lowercase name,
+// The answer is `{ status, headers, bytes }`, the headers by lowercase name,
 // each one string (a repeated one, `set-cookie` above all, joined with ", "
 // as fetch's Headers join it), so requestThisMachine hands smoke what
 // `fetch` did. `[::1]` connects to ::1, every other name to 127.0.0.1.
@@ -179,7 +184,7 @@ function sendToThisMachine(parsed, method, headers, body, timeoutMs) {
           for (const [name, value] of Object.entries(response.headers)) {
             if (value !== undefined) answered[name.toLowerCase()] = Array.isArray(value) ? value.join(', ') : String(value);
           }
-          resolve({ status: response.statusCode ?? 0, headers: answered, text: Buffer.concat(chunks).toString('utf8') });
+          resolve({ status: response.statusCode ?? 0, headers: answered, bytes: Buffer.concat(chunks) });
         });
       },
     );
@@ -203,7 +208,8 @@ export async function requestThisMachine(url, { method = 'GET', headers = {}, bo
   if (!isLocalDesk(url)) {
     throw new Error(`the desk at ${parsed.protocol}//${parsed.host} is not on this laptop, so nothing was sent to it.`);
   }
-  return sendToThisMachine(parsed, method, headers, body, timeoutMs);
+  const { bytes, ...answer } = await sendToThisMachine(parsed, method, headers, body, timeoutMs);
+  return { ...answer, text: bytes.toString('utf8') };
 }
 
 // A form, as RFC 8628 has the device and token endpoints read.
@@ -219,9 +225,18 @@ export function postForm(url, fields, { timeoutMs = DESK_TIMEOUT_MS } = {}) {
 
 // JSON, with the session token as a bearer when one is given.
 export function postJson(url, body, { token, timeoutMs = DESK_TIMEOUT_MS } = {}) {
+  return send(url, 'POST', jsonHeaders(token), JSON.stringify(body), timeoutMs);
+}
+function jsonHeaders(token) {
   const headers = { 'content-type': 'application/json', accept: 'application/json' };
   if (token) headers.authorization = `Bearer ${token}`;
-  return send(url, 'POST', headers, JSON.stringify(body), timeoutMs);
+  return headers;
+}
+
+// ALYDAS-1065, S4. The same, for an answer that is a file: `{ status, bytes }`
+// as they arrived, whatever the status. A runner fetches a start's images.
+export function postForBytes(url, body, { token, timeoutMs = DESK_TIMEOUT_MS } = {}) {
+  return answerTo(url, 'POST', jsonHeaders(token), JSON.stringify(body), timeoutMs);
 }
 
 // ALYDAS-379, S1. A GET with no body and no token, for the desk's

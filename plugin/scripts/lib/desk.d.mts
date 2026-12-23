@@ -21,6 +21,11 @@ export function postJson(
   options?: { token?: string; timeoutMs?: number },
 ): Promise<DeskAnswer>;
 
+export function postForBytes(
+  url: string,
+  body: unknown,
+  options?: { token?: string; timeoutMs?: number },
+): Promise<{ status: number; bytes: Buffer }>;
 export function getJson(url: string, options?: { timeoutMs?: number }): Promise<DeskAnswer>;
 
 // ALYDAS-391: plain http to this laptop (localhost, 127.0.0.1, [::1] or a

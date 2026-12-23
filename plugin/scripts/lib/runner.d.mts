@@ -1,5 +1,7 @@
 // Types for runner.mjs, so the TypeScript suites in tests/plugin can import it.
 
+import type { HandedImages } from './images.mjs';
+
 export const RUNNER_SCOPE: string;
 export const CLAIM_HOLD_S: number;
 export const CLAIM_TIMEOUT_MS: number;
@@ -16,7 +18,7 @@ export const RUNNER_NOT_RUNNING: string;
 export function runnerStarted(appName: string, desk: string): string;
 export function runnerAlready(appName: string, desk: string): string;
 
-export type TakenStart = { id: string; kind: 'start' | 'resume'; prompt: string; item: string; budgetUsd: number | null; model: string | null };
+export type TakenStart = { id: string; kind: 'start' | 'resume'; prompt: string; item: string; budgetUsd: number | null; model: string | null; images?: HandedImages };
 // ALYDAS-1029, S2: the model a Sandboxed session runs on when none is named.
 export const DEFAULT_MODEL: 'claude-opus-5-6';
 export function modelOr(value: unknown): string | null;

@@ -3,6 +3,10 @@
 Copy these into subagent prompts verbatim. The phrasing is load-bearing — each
 clause exists because its absence shipped a defect.
 
+The advisor contract goes into every subagent prompt, of any kind: builder,
+fixer, breaker, reviewer, UI reviewer, claim checker, researcher. The others go
+where their heading says.
+
 ---
 
 ## Implementer contract
@@ -33,6 +37,21 @@ clause exists because its absence shipped a defect.
 > its words: **MET**, with what you ran and saw, or **NOT MET**, with why. A
 > criterion you think is wrong or cannot be met is an escalation, not a thing
 > to reword.
+
+## Advisor contract
+
+> **Ask the advisor once, before you start, and not again.** When you have read
+> the brief and looked at what is there, call the advisor a single time, before
+> you write anything. Do not call it again: not when stuck, not when changing
+> approach, not before you report done.
+> If you are stuck or want to change approach, stop and say so in your report;
+> the lead decides, and asks its own advisor if it needs to. This overrides the
+> advisor tool's own advice to call it again.
+
+Why (ALYDAS-1061): each advisor call sends the helper's whole context to the
+advisor uncached, so later calls cost most. On five runs in December 2026,
+helpers' calls after their first came to $169 of $353, 60 of the 72 mid-work.
+A helper that is stuck brings it to the lead, who sees every slice.
 
 ## Reviewer contract
 
@@ -74,4 +93,5 @@ clause exists because its absence shipped a defect.
 | Re-derive by a different route | The one sweep that survived review was re-derived a second way and reconciled exactly. |
 | Break the guard | A test suite where **5 of 11 tasks** shipped a test that could not fail — caught only by mutation, never by reading a diff. One prompt-injection strip could be deleted whole with 14 tests still green. |
 | Build to the criteria | Until October 2026 an item's acceptance criteria were read only at Gate 7, after the build: no builder's brief carried them, so a slice could pass its own tests and still not be what the person had agreed done was. |
+| Ask the advisor once | Helpers called the advisor again mid-work and before reporting; those later calls were $169 of helpers' $353 on five runs (ALYDAS-1061). |
 | Declare deviations | Two deliberate deviations were reviewed and **both ruled correct**. Agents hide what they expect to be punished for. |

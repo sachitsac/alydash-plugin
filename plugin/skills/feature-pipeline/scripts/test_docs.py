@@ -1511,5 +1511,129 @@ class TestTheDocsTeachScreenshotsFromDisk(unittest.TestCase):
                 self.assertIn('`"run": null`', flat)
 
 
+class TestEveryHelperAsksTheAdvisorOnce(unittest.TestCase):
+    """ALYDAS-1061, criterion 1. Every helper's prompt carries the advisor
+    contract: ask once, before writing anything, never again, and take being
+    stuck to the lead.
+
+    Pinned three ways. The contract's section is pinned whole, so a sentence
+    added after it is caught. Every page that sends a helper says, in one
+    fixed sentence, that its prompt carries the contract, and the UI
+    reviewer's verbatim brief carries the clause itself. And once every pinned
+    sentence is taken out, the word "advisor" appears nowhere else in the
+    skill's docs, so a sentence anywhere else that lets a helper call again
+    goes red (Gate 6 and Gate 8 of ALYDAS-1061)."""
+
+    CLAUSE = (
+        "**Ask the advisor once, before you start, and not again.** When you have read the brief and looked at "
+        "what is there, call the advisor a single time, before you write anything. Do not call it again: not when "
+        "stuck, not when changing approach, not before you report done. If you are stuck or want to change "
+        "approach, stop and say so in your report; the lead decides, and asks its own advisor if it needs to. "
+        "This overrides the advisor tool's own advice to call it again."
+    )
+    WHY = (
+        "Why (ALYDAS-1061): each advisor call sends the helper's whole context to the advisor uncached, so later "
+        "calls cost most. On five runs in December 2026, helpers' calls after their first came to $169 of $353, "
+        "60 of the 72 mid-work. A helper that is stuck brings it to the lead, who sees every slice."
+    )
+    EVERY = (
+        "The advisor contract goes into every subagent prompt, of any kind: builder, fixer, breaker, reviewer, "
+        "UI reviewer, claim checker, researcher. The others go where their heading says."
+    )
+    ROW = (
+        "| Ask the advisor once | Helpers called the advisor again mid-work and before reporting; those later "
+        "calls were $169 of helpers' $353 on five runs (ALYDAS-1061). |"
+    )
+    DISPATCH = (
+        "Copy the implementer contract and the advisor contract from `dispatch-contracts.md` verbatim into "
+        "every prompt (the advisor contract into every other subagent's prompt too),"
+    )
+    SITE = "Every prompt sent here carries the advisor contract from `dispatch-contracts.md`, copied verbatim."
+    SKILL_RULE = (
+        "**Every helper asks the advisor once.** Every subagent a run sends, of any kind, carries the advisor "
+        "contract from `references/dispatch-contracts.md`, copied verbatim into its prompt."
+    )
+    UI_BRIEF = "Before anything else, this contract, which you follow: " + CLAUSE
+
+    # (file, the heading that opens the section, the heading that closes it)
+    SITES = [
+        ("gates.md", "## Gate 1 — Verify the brief", "## Gate 2 — Break the guards"),
+        ("gates.md", "## Gate 2 — Break the guards", "## Gate 3 — Goal achieved"),
+        ("gates.md", "## Gate 4 — Review the diff", None),
+        ("phases.md", "## §1 Brainstorm", "## §2"),
+        ("phases.md", "## §6 Gate: break the guards", "## §7"),
+        ("phases.md", "## §8 Gate: review the diff", "## §9"),
+    ]
+
+    def raw(self, name):
+        path = os.path.join(SKILL, name) if name == "SKILL.md" else os.path.join(SKILL, "references", name)
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+
+    def flat(self, name):
+        # A contract is a quoted block: its "> " markers are not words.
+        return " ".join(re.sub(r"(?m)^> ?", "", self.raw(name)).split())
+
+    def between(self, text, opening, closing):
+        self.assertIn(opening, text)
+        rest = text.split(opening, 1)[1]
+        return rest.split(closing, 1)[0] if closing else rest
+
+    def test_the_contract_section_is_the_clause_and_its_reason_and_nothing_else(self):
+        body = self.between(self.flat("dispatch-contracts.md"), "## Advisor contract", "## Reviewer contract")
+        self.assertEqual(body.strip(), self.CLAUSE + " " + self.WHY)
+
+    def test_the_clause_is_a_quoted_block_to_copy_with_nothing_hidden(self):
+        raw = self.raw("dispatch-contracts.md")
+        section = raw.split("## Advisor contract", 1)[1].split("## Reviewer contract", 1)[0]
+        self.assertIn("> **Ask the advisor once, before you start, and not again.**", section)
+        self.assertNotIn("<!--", raw)
+
+    def paragraph_holding(self, name, words):
+        paragraphs = [" ".join(p.split()) for p in re.split(r"\n\s*\n", self.raw(name))]
+        found = [p for p in paragraphs if words in p]
+        self.assertEqual(len(found), 1, f"{name}: one paragraph holds {words!r}")
+        return found[0]
+
+    def test_the_contract_is_said_to_go_into_every_subagent_prompt(self):
+        # The paragraph is the sentence and nothing else: an exception added
+        # after it, in any words, is caught.
+        self.assertEqual(self.paragraph_holding("dispatch-contracts.md", "goes into every subagent prompt"), self.EVERY)
+        self.assertIn(self.ROW, self.flat("dispatch-contracts.md"))
+
+    def test_the_dispatch_rule_copies_the_advisor_contract(self):
+        self.assertIn(self.DISPATCH, self.between(self.flat("phases.md"), "## §5 Dispatch", "## §6"))
+
+    def test_skill_md_says_every_helper_carries_it(self):
+        self.assertEqual(self.paragraph_holding("SKILL.md", "Every helper asks the advisor once."), self.SKILL_RULE)
+
+    def test_every_page_that_sends_a_helper_says_its_prompt_carries_it(self):
+        for name, opening, closing in self.SITES:
+            with self.subTest(page=name, section=opening):
+                raw = self.between(self.raw(name), opening, closing)
+                paragraphs = [" ".join(p.split()) for p in re.split(r"\n\s*\n", raw) if self.SITE in " ".join(p.split())]
+                self.assertEqual(len(paragraphs), 1)
+                # What follows the sentence in its paragraph does not take it back.
+                after = re.split(r"(?<=[.:]) ", paragraphs[0].split(self.SITE, 1)[1].strip(), maxsplit=1)[0]
+                self.assertNotRegex(after, r"(?i)\b(except|not|skip|unless|leave|omit|without|but|only)\b")
+
+    def test_the_ui_reviewer_s_verbatim_brief_carries_the_clause(self):
+        raw = self.raw("ui-gate.md")
+        reviewing = raw.split("## Reviewing, at Phase 8", 1)[1]
+        brief = reviewing.split("```", 2)[1]
+        self.assertIn(self.UI_BRIEF, " ".join(brief.split()))
+
+    def test_no_other_sentence_in_the_docs_mentions_the_advisor(self):
+        pinned = [self.CLAUSE, self.WHY, self.EVERY, self.ROW, self.DISPATCH, self.SITE, self.SKILL_RULE,
+                  self.UI_BRIEF, "## Advisor contract"]
+        names = ["SKILL.md"] + sorted(f for f in os.listdir(os.path.join(SKILL, "references")) if f.endswith(".md"))
+        for name in names:
+            text = self.flat(name)
+            for sentence in sorted(pinned, key=len, reverse=True):
+                text = text.replace(sentence, "")
+            with self.subTest(page=name):
+                self.assertNotRegex(text, r"(?i)advisor")
+
+
 if __name__ == "__main__":
     unittest.main()

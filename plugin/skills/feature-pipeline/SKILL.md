@@ -34,6 +34,10 @@ PIPE="${CLAUDE_PLUGIN_ROOT}/skills/feature-pipeline/scripts/pipeline.py"   # pyt
 | 8 | **Gate: review the diff** | `references/gates.md` §4; a UI run also runs the UI gate, `references/ui-gate.md` | `measurements/<date>-<slug>-review.md` + `measurements/<date>-<slug>-review.json`, recorded with `review record <slug>`, + fixes; on a UI run, `measurements/<date>-<slug>-ui-gate-report-<screen>.json` | yes |
 | 9 | Finish | §9 | `handoffs/<date>-<slug>-resume.md`, PR text if the repo uses PRs | yes |
 
+**Every helper asks the advisor once.** Every subagent a run sends, of any
+kind, carries the advisor contract from `references/dispatch-contracts.md`,
+copied verbatim into its prompt.
+
 Artifact root defaults to `docs/superpowers/`. If the repo has its own docs
 convention, pass `--root` to every script call and say which you picked. Every
 artifact is committed to the repo, never `/tmp`.

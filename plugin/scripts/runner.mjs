@@ -104,6 +104,7 @@ import { fileURLToPath } from 'node:url';
 import { CARRY_ON_TRIES, GAVE_UP, carriedOn, carryOnPrompt, carryOnReason, closingBeat } from './lib/carry-on.mjs';
 import { CREDENTIALS_FILE, ensurePrivateDir, isLive, pickCredential, pluginDataDir, readCredentials, saveCredential, sendsHeartbeat, writePrivateJson } from './lib/credentials.mjs';
 import { deskUrl, getJson, postJson } from './lib/desk.mjs';
+import { clearImages, clearOldImages, fetchImages, withImages } from './lib/images.mjs';
 import { repoOf } from './lib/repo.mjs';
 import {
   ACK_RETRY_MS,
@@ -140,7 +141,7 @@ import {
 } from './lib/runner.mjs';
 import { isAlive, pulseBody, startedOf } from './lib/watch.mjs';
 import { gitFacts, lastReplyText } from './lib/outcome.mjs';
-import { AGENT, SENDS_VERSION, diedBeat, endedBeat, replyLine, runName, runStartOf, sendsPrompt } from './lib/session.mjs';
+import { AGENT, SENDS_VERSION, diedBeat, endedBeat, itemRetry, replyLine, runName, runStartOf, sendsPrompt } from './lib/session.mjs';
 import { branchFor, gitAuthEnv, withoutSecrets, wrapUpPlan } from './lib/wrap-up.mjs';
 import {
   DONE_PATH,
@@ -1104,6 +1105,20 @@ function unlaunchedBeat(id, session) {
   return body === null ? null : { ...body, session };
 }
 
+// ALYDAS-1065. What that beat says of a start whose images could not be had:
+// about its item, so its page offers to start again there, and with its one
+// step failed, so the page reads Failed with the reply under it. With neither
+// the desk reads a run that finished and draws no reply at all.
+const STOPPED_FETCHING = 'The laptop runner stopped before this start had its images, so the agent was not started. Start again: its images are still picked.';
+function notFetched(item, why) {
+  return {
+    ...(typeof item === 'string' && item !== '' ? { workItem: item } : {}),
+    statusLine: 'Not started',
+    reply: why,
+    ledger: { phases: [{ n: 1, name: 'Fetch the images', status: 'failed' }] },
+  };
+}
+
 // A worktree beside the repository at origin's default branch, detached: the
 // session makes its own branch.
 async function makeWorktree(root, path) {
@@ -1309,6 +1324,7 @@ async function work(jobFile, nonce) {
   }
 
   while (!leaving && ours()) {
+    clearOldImages(job.dataDir, seenOf());
     const entry = entryNow();
     if (entry === null) {
       logLine(files, 'no live connection with claim:RunStart for this repository; the runner stopped');
@@ -1333,7 +1349,7 @@ async function work(jobFile, nonce) {
     const asked = Date.now();
     let reply = null;
     try {
-      reply = await postJson(`${entry.desk}${CLAIM_PATH}`, { wait: CLAIM_HOLD_S }, { token: entry.token, timeoutMs: CLAIM_TIMEOUT_MS });
+      reply = await postJson(`${entry.desk}${CLAIM_PATH}`, { wait: CLAIM_HOLD_S, images: true }, { token: entry.token, timeoutMs: CLAIM_TIMEOUT_MS });
     } catch (error) {
       logLine(files, `the claim did not reach the desk: ${errorText(error)}`);
       await sleep(CLAIM_BACKOFF_MS);
@@ -1395,8 +1411,10 @@ async function work(jobFile, nonce) {
       if (!ours()) return;
     }
     if (outcome === 'launch' && !late) return launch(entry, id, { ...began, acked: true, ackStatus: status });
-    if (outcome === 'launch') await endUnlaunched(id, began.session);
+    // A start with images may be late for the time they took: it says so.
+    if (outcome === 'launch') await endUnlaunched(id, began.session, began.images === undefined ? null : notFetched(began.item, STOPPED_FETCHING));
     await clearWorktree(job.root, worktreePath(job.root, id));
+    clearImages(job.dataDir, id);
     forget(id);
     if (late) {
       logLine(files, `dropped ${id}: its acknowledgement window ended before it was launched, so nothing was launched`);
@@ -1420,8 +1438,25 @@ async function work(jobFile, nonce) {
   // filed the start is filed as being launched, with no prompt, so a worker
   // that finds it so (this one died in between) does not take it for one that
   // waits to launch, and launch the session a second time.
+  //
+  // ALYDAS-1065, S4. Before that, the start's images are fetched, while it is
+  // still filed as one that waits to launch: a worker stopped among them
+  // leaves a start the next one settles, and fetches for again. One that
+  // cannot be had ends the start, which says which and why, and no session.
   async function launch(entry, id, began) {
-    const { prompt, ...rest } = began;
+    const { prompt: told, images, ...rest } = began;
+    let prompt = told;
+    if (images !== undefined) {
+      const got = await fetchImages({ desk: entry.desk, token: entry.token, start: id, images, dataDir: job.dataDir });
+      if (!got.ok) {
+        logLine(files, `did not begin ${id}: ${got.why}`);
+        await endUnlaunched(id, began.session, notFetched(began.item, got.why));
+        await clearWorktree(job.root, worktreePath(job.root, id));
+        file(id, { ...rest, done: true });
+        return;
+      }
+      prompt = withImages(told, got.paths);
+    }
     file(id, { ...rest, launching: true });
     const { child, error } = await spawnSession({
       prompt,
@@ -1445,13 +1480,18 @@ async function work(jobFile, nonce) {
 
   // A start acknowledged whose claude could not be launched. No hook wrote a
   // state for it, so the ended beat is made here, for the session the
-  // acknowledgement named.
-  async function endUnlaunched(id, session) {
+  // acknowledgement named, with what there is to say of it (`said`).
+  async function endUnlaunched(id, session, said = null) {
     try {
-      const body = unlaunchedBeat(id, session);
+      const beat = unlaunchedBeat(id, session);
+      const body = beat === null || said === null ? beat : { ...beat, ...said };
       const entry = pickCredential(job.dataDir, job.repo, { desk: job.desk });
       if (body === null || !isLive(entry) || !sendsHeartbeat(entry)) return;
-      const reply = await postJson(`${entry.desk}${HEARTBEAT_PATH}`, body, { token: entry.token }).catch(() => null);
+      const send = (one) => postJson(`${entry.desk}${HEARTBEAT_PATH}`, one, { token: entry.token }).catch(() => null);
+      const first = await send(body);
+      // A desk that will not link the item still hears why, as the hook's beats do.
+      const bare = itemRetry(body, first);
+      const reply = bare === null ? first : await send(bare);
       logLine(files, `${id} was acknowledged and never launched, so the runner sent its ended beat (${reply === null ? 'it did not reach the desk' : reply.status})`);
     } catch (error) {
       logLine(files, `could not end ${id} on the desk: ${errorText(error)}`);
@@ -1466,8 +1506,15 @@ async function work(jobFile, nonce) {
     // for it.
     const unbegun = !firstDelivery(seen, taken.id) && typeof seen[taken.id]?.session !== 'string';
     if (!firstDelivery(seen, taken.id) && !unbegun) {
-      // Delivered again before it was launched: settled as the loop does.
-      if (waitsToLaunch(seen[taken.id])) return settle(entry, taken.id, seen[taken.id]);
+      // Delivered again before it was launched: settled as the loop does. Its
+      // images are the ones handed over now, since each hand-over's key ends
+      // the one before it.
+      if (waitsToLaunch(seen[taken.id])) {
+        const { images: _was, ...filed } = seen[taken.id];
+        const again = { ...filed, ...(taken.images === undefined ? {} : { images: taken.images }) };
+        file(taken.id, again);
+        return settle(entry, taken.id, again);
+      }
       // Delivered again after it was launched, or once it was done: the desk
       // took its acknowledgement before the launch, so there is nothing to say.
       return;
@@ -1499,7 +1546,7 @@ async function work(jobFile, nonce) {
     }
     // The session is named before it runs, so the acknowledgement can name it.
     const session = randomUUID();
-    const began = { session, ref: `session-${session}`, pid: null, worktree: path, item: taken.item, budgetUsd: taken.budgetUsd, prompt: taken.prompt, acked: false, at };
+    const began = { session, ref: `session-${session}`, pid: null, worktree: path, item: taken.item, budgetUsd: taken.budgetUsd, prompt: taken.prompt, ...(taken.images === undefined ? {} : { images: taken.images }), acked: false, at };
     file(taken.id, began);
     await settle(entry, taken.id, began);
   }
@@ -2014,6 +2061,17 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
       await step('installing', { at: began ?? new Date() });
       write({ v: 1, start: pickup.start.id, repository: pickup.repository, clone, worktree: worktreePath(clone, pickup.start.id), session: randomUUID(), item: pickup.start.item, budgetUsd: pickup.start.budgetUsd, skill: pickup.skill, model: machineModel({ start: pickup.start, state: null }), step: 'new' });
     }
+    // ALYDAS-1065, S5. The start's images, before anything longer is begun:
+    // fetched at every boot that is still setting up, since the key is that
+    // boot's and the prompt names the files.
+    let prompt = pickup.start.prompt;
+    if (pickup.start.images !== undefined) {
+      await step('fetching-images');
+      const got = await fetchImages({ desk: pickup.desk, token: pickup.token, start: pickup.start.id, images: pickup.start.images, dataDir });
+      if (!got.ok) return await fail(got.why, state.session);
+      prompt = withImages(prompt, got.paths);
+      say(`Fetched ${got.paths.length} ${got.paths.length === 1 ? 'image' : 'images'}.`);
+    }
     try {
       if (state.step === 'new') {
         await step('cloning');
@@ -2092,7 +2150,7 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
     // so a restart never launches a second.
     write({ ...state, step: 'launching' });
     await step('session-started');
-    const { child, exited, error } = await spawnSession({ prompt: pickup.start.prompt, session: state.session, worktree: state.worktree, env: runEnv(), log: join(files.logs, 'session.log'), model: runModel() });
+    const { child, exited, error } = await spawnSession({ prompt, session: state.session, worktree: state.worktree, env: runEnv(), log: join(files.logs, 'session.log'), model: runModel() });
     if (child === null) return await fail(`Claude Code could not be started on the machine: ${errorText(error)}`, state.session);
     write({ ...state, step: 'launched', pid: child.pid, started: await startedOf(child.pid) });
     say(`Began ${pickup.start.id} as session ${state.session} in ${state.worktree}.`);

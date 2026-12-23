@@ -29,6 +29,7 @@
 
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { imagesOf } from './images.mjs';
 
 // The scope a start is claimed with, the laptop runner module's grant
 // (connect.mjs RUNNER_SCOPE, which connect asks for).
@@ -96,7 +97,8 @@ export const modelOr = (value) => (typeof value === 'string' && value.trim() !==
 // A start the desk handed over, as the worker takes it, or null for one it
 // cannot run: an id it would never hand out, or no prompt. `model` is the
 // one the start names, or null: the laptop launches with none, and a machine
-// falls back (lib/sandbox.mjs machineModel).
+// falls back (lib/sandbox.mjs machineModel). ALYDAS-1065: `images` is what
+// the desk said of its images (lib/images.mjs), left out for a start with none.
 export function startOf(json) {
   const start = json?.start;
   if (start === null || typeof start !== 'object') return null;
@@ -104,7 +106,8 @@ export function startOf(json) {
   if (typeof start.prompt !== 'string' || start.prompt.trim() === '') return null;
   const key = typeof start.subject?.key === 'string' ? start.subject.key : '';
   const budget = typeof start.budgetUsd === 'number' && Number.isFinite(start.budgetUsd) && start.budgetUsd > 0 ? start.budgetUsd : null;
-  return { id: start.id, kind: start.kind === 'resume' ? 'resume' : 'start', prompt: start.prompt, item: key, budgetUsd: budget, model: modelOr(start.model) };
+  const images = imagesOf(start.images);
+  return { id: start.id, kind: start.kind === 'resume' ? 'resume' : 'start', prompt: start.prompt, item: key, budgetUsd: budget, model: modelOr(start.model), ...(images === null ? {} : { images }) };
 }
 
 // Where a start's worktree goes: beside the repository, never inside it (a

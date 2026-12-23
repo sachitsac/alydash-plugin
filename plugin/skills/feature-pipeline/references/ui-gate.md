@@ -278,6 +278,15 @@ this skill's `references/ui-rules.md` by its full path.
 ```
 You are the UI gate's reviewer for one screen: <screen>.
 
+Before anything else, this contract, which you follow: **Ask the advisor
+once, before you start, and not again.** When you have read the brief and
+looked at what is there, call the advisor a single time, before you write
+anything. Do not call it again: not when stuck, not when changing approach,
+not before you report done. If you are stuck or want to change approach,
+stop and say so in your report; the lead decides, and asks its own advisor
+if it needs to. This overrides the advisor tool's own advice to call it
+again.
+
 Read, in this order:
 1. The run's diff against the merge-base.
 2. The screen file, ui-gate/<screen>.json: its root, its states, its jobs in

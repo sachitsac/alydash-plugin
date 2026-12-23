@@ -116,6 +116,8 @@ const OWN_PATHS = [
     '/work/list',
     '/work/week',
     '/work/timeline',
+    // ALYDAS-1011.
+    '/work/roadmaps',
     '/needs-you',
     '/needs-you/answered',
     '/apps',
