@@ -59,7 +59,11 @@ const DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
 // the proposal with the credential this stores.
 export const RUNNER_SCOPE = 'claim:RunStart';
 export const PROPOSE_SCOPE = 'propose:Proposal';
-export const SCOPES = `${RUNNER_SCOPE} heartbeat:AgentSession raise:Ask read:WorkItem attach:Attachment tick:Criterion ${PROPOSE_SCOPE}`;
+// ALYDAS-1029, S2 (L5). And Read runs, after Propose items, so an agent can
+// follow a run of its own app (`read_run`). No preset gains it: a reader gets
+// it by asking.
+export const RUN_READ_SCOPE = 'read:Run';
+export const SCOPES = `${RUNNER_SCOPE} heartbeat:AgentSession raise:Ask read:WorkItem attach:Attachment tick:Criterion ${PROPOSE_SCOPE} ${RUN_READ_SCOPE}`;
 
 // ALYDAS-379, S1. A desk built without runs or without Work grants fewer than
 // SCOPES names, and refuses a request that names a scope it does not grant
@@ -76,10 +80,11 @@ const noneOffered = (desk) =>
 // from before, or one that cannot be reached), so the desk answers as it did
 // before this read. ALYDAS-127, S5 (amendment 10): never claim:RunStart
 // unlisted, which a desk from before the laptop runner would refuse; nor,
-// since ALYDAS-1038, propose:Proposal, which such a desk may refuse too.
+// since ALYDAS-1038, propose:Proposal, which such a desk may refuse too; nor,
+// for the same reason, read:Run (ALYDAS-1029).
 async function scopesFor(desk, get) {
   const wanted = SCOPES.split(' ');
-  const before = wanted.filter((scope) => scope !== RUNNER_SCOPE && scope !== PROPOSE_SCOPE);
+  const before = wanted.filter((scope) => scope !== RUNNER_SCOPE && scope !== PROPOSE_SCOPE && scope !== RUN_READ_SCOPE);
   let answer;
   try {
     answer = await get(`${desk}${METADATA_PATH}`);

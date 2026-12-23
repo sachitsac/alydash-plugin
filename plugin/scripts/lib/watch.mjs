@@ -116,6 +116,38 @@ export function watchStep({ job, nonce, state, now, lastPulseAt, alive = isAlive
   return lastPulseAt === null || now - lastPulseAt >= PULSE_MS ? 'pulse' : 'wait';
 }
 
+// ALYDAS-1029, S8 (criterion 10). While a desk-started run is live its
+// ledger is pushed at least every ten minutes, so a long build phase is never
+// read from git as a dead run. Nothing of the run's own runs between two of
+// its pipeline.py calls, so the watcher, the one process alive for the whole
+// session, asks for it: `pipeline.py tick`, which itself decides whether this
+// checkout's run is desk-started and its last ledger commit old enough, and
+// commits and pushes the board files if so (`hook.mjs` runTick). The tick
+// rate-limits itself, so the watcher adds no limit of its own: one stacked on
+// the tick's would leave gaps past ten minutes.
+//
+// This is when the watcher tries: at every pulse, with the desk's start in
+// its environment (ALYDASH_RUN_START, which the runners give Claude Code and
+// the hooks inherit) and the session's cwd in its job, and never while one
+// still runs. A tick that hangs is stopped at TICK_TIMEOUT_MS (the tick's own
+// worst case is about four minutes). A pipeline.py synced before `tick`
+// answers "invalid choice" with exit 2: one python3 start a pulse.
+export const TICK_TIMEOUT_MS = 5 * 60_000;
+
+// Gate 6 of wave 3: ALYDASH_TICK_TIMEOUT_MS, a whole number of milliseconds,
+// stands in for TICK_TIMEOUT_MS in the tests only, so a tick that hangs can
+// be seen stopped without a five-minute wait. Anything else is the constant.
+export function tickTimeout(env) {
+  const ms = Number(env?.ALYDASH_TICK_TIMEOUT_MS);
+  return Number.isInteger(ms) && ms > 0 ? ms : TICK_TIMEOUT_MS;
+}
+
+export function tickDue({ runStart, cwd, running }) {
+  if (running) return false;
+  if (typeof runStart !== 'string' || runStart.trim() === '') return false;
+  return typeof cwd === 'string' && cwd !== '';
+}
+
 // The pulse's body: the run and the three fields every beat names, and
 // `pulse: true`, on which the desk stamps the run alive and changes nothing
 // else. It asks for no answers, and the desk takes no message on it.

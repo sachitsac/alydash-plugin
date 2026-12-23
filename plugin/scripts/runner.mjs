@@ -187,6 +187,15 @@ import {
   signedIn,
   NO_SIGN_IN,
   withoutTokens,
+  machineModel,
+  pauseInOrder,
+  resumeInOrder,
+  HOLD_NOT_PUSHED,
+  HOLD_NOT_PUSHED_EXIT,
+  heldRunEnd,
+  holdNotPushedReply,
+  notPushedAgain,
+  withRunModel,
   setupLimitMs,
   setupTimedOut,
   turnEnded,
@@ -530,7 +539,10 @@ function foreground(command, args, { cwd, env, until = null }) {
 // below comes round to that hold and waits at it. Without it, carry runs
 // `claude` in the foreground and waits for it to exit, as it always did:
 // the laptop worker passes none.
-export async function carry({ worktree, session, env = process.env, outcome = null, leaveOpen = false, holdFor = null, runResumed = null }) {
+//
+// ALYDAS-1029, S2. With `model`, every session carry resumes runs on it (a
+// sandbox machine always passes one); without, none is named (the laptop).
+export async function carry({ worktree, session, env = process.env, outcome = null, leaveOpen = false, holdFor = null, runResumed = null, model = null }) {
   const lines = [];
   // F6 of the fix pass after Gate 8. A resume is said as it happens, before
   // the session runs, and is not kept among the lines carry ends with: main
@@ -601,7 +613,7 @@ export async function carry({ worktree, session, env = process.env, outcome = nu
       const next = carriedOn(record);
       writePrivateJson(lastFileOf(dataDir, session), next);
       say(`The session ended with a command of its own still running; resuming session ${session} (carry-on ${next.tries} of ${CARRY_ON_TRIES}).`);
-      await resumed(resumeArgs(carryOnPrompt(record), session));
+      await resumed(resumeArgs(carryOnPrompt(record), session, model));
       continue;
     }
     if (heldKey(held) === last) {
@@ -613,6 +625,13 @@ export async function carry({ worktree, session, env = process.env, outcome = nu
     const waited = await foreground('python3', [...pipeline, 'hold', held.slug, String(held.n)], { cwd: worktree, env: holdEnv, until: pauseAt });
     if (waited.cut) {
       return ends('paused', `Phase ${held.n} is still waiting on the desk ${Math.round(holdFor / 1000)} seconds into its hold, so the wait stops here. The question stays open on the desk.`);
+    }
+    // ALYDAS-1029, Gate 6 (the lead's ruling (a)). On a machine (a wait that
+    // can pause), a hold that could not be pushed did not wait: it is a pause,
+    // named on the ledger, and never an unanswered hold. The laptop, which
+    // never pauses, is as before.
+    if (pauseAt !== null && waited.code === HOLD_NOT_PUSHED_EXIT) {
+      return { ...(await ends('paused', `The hold on phase ${held.n} could not be pushed to origin, so it did not wait.`)), why: HOLD_NOT_PUSHED };
     }
     const ledger = ledgersIn(worktree).find((one) => one.run?.slug === held.slug) ?? null;
     const phase = ledger?.run?.phases?.find((one) => one?.n === held.n) ?? null;
@@ -627,7 +646,7 @@ export async function carry({ worktree, session, env = process.env, outcome = nu
     // on once the session has been resumed past it.
     const before = dataDir === null ? null : endRecordOf(dataDir, session);
     if (before !== null) writePrivateJson(lastFileOf(dataDir, session), { ...before, used: true });
-    await resumed(resumeArgs(prompt, session));
+    await resumed(resumeArgs(prompt, session, model));
   }
 }
 
@@ -636,10 +655,15 @@ export async function carry({ worktree, session, env = process.env, outcome = nu
 // it. The rules are lib/wrap-up.mjs's.
 
 // A command to its end: whether it succeeded, and what it printed.
+// The words `wrapUp` says a refused push with, before git's reason.
+const GIT_REFUSED = 'git refused the push: ';
+
 function ran(command, args, { cwd, env, timeout = 60_000 }) {
   return new Promise((resolve) => {
     execFile(command, args, { cwd, env, timeout }, (error, stdout, stderr) => {
-      resolve({ ok: !error, out: String(stdout ?? '').trim(), err: String(stderr ?? '').trim() });
+      // ALYDAS-1029, Gate 6: and its exit code, for a pause logged whose own push failed (pauseInOrder).
+      const code = !error ? 0 : typeof error.code === 'number' ? error.code : null;
+      resolve({ ok: !error, code, out: String(stdout ?? '').trim(), err: String(stderr ?? '').trim() });
     });
   });
 }
@@ -736,7 +760,7 @@ export async function wrapUp({ worktree, session = '', env = process.env }) {
     // The line that says why: git's own error, or the ref it rejected.
     const said = pushed.err.split('\n').map((line) => line.trim()).filter((line) => line !== '');
     const why = withoutSecrets(said.find((line) => /^(fatal|error): |\[(remote )?rejected\]/.test(line)) ?? said[0] ?? '', token).slice(0, 300);
-    if (why !== '') lines.push(`git refused the push: ${why}`);
+    if (why !== '') lines.push(`${GIT_REFUSED}${why}`);
   }
   const delivered = (one) => one.onOrigin === true || (Number.isInteger(one.ahead) && one.ahead > 0 && !refused.includes(one.branch));
   // F8d. Only the run's branches: HEAD's when it is the run's (or, with no
@@ -1056,12 +1080,12 @@ const errorText = (error) => (error instanceof Error ? error.message : 'unknown 
 // `worktree`, with `env` and nothing else, in a process group of its own,
 // what it prints appended to `log`. Answers the child once it runs, with a
 // promise of its exit code, or no child and the error when it could not be
-// started.
-async function spawnSession({ prompt, session, worktree, env, log }) {
+// started. ALYDAS-1029: on `model` when one is given (a machine's).
+async function spawnSession({ prompt, session, worktree, env, log, model = null }) {
   const out = openSync(log, 'a', 0o600);
   let child;
   try {
-    child = spawn('claude', claudeArgs(prompt, session), { cwd: worktree, env, detached: true, stdio: ['ignore', out, out] });
+    child = spawn('claude', claudeArgs(prompt, session, model), { cwd: worktree, env, detached: true, stdio: ['ignore', out, out] });
   } finally {
     closeSync(out);
   }
@@ -1666,6 +1690,12 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
   };
 
   let state = null;
+  // ALYDAS-1029, S2. The model the session runs on (lib/sandbox.mjs
+  // machineModel), and the environment it is spawned with, which names it.
+  const runModel = () => machineModel({ start: pickup.start, state });
+  const runEnv = () => withRunModel(sessionEnv, runModel());
+  // The pipeline's `log --commit` for a pause or a resume, in the run's checkout.
+  const machineLog = (args) => ran('python3', args, { cwd: state.worktree, env: { ...runEnv(), CLAUDE_CODE_SESSION_ID: state.session }, timeout: 180_000 });
   const write = (next) => {
     state = { ...next, at: Date.now() };
     writePrivateJson(files.state, state);
@@ -1764,6 +1794,30 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
     write({ ...state, ended: 'failed' });
     await told(DONE_PATH, 'done');
     return await shutDown('the start failed');
+  };
+
+  // Gate 8 (desk D-1). The hold at `held` could not be pushed at a boot after
+  // a pause for that: the run is ended with `why`. The run that says it is
+  // the pipeline's (`heldRunEnd`), the one the item opens and the page reads
+  // the start's ending on, whose session's own run ended at the hold. Then
+  // what was committed is pushed when origin takes it, the state is filed
+  // failed, the desk is told done (which deletes the machine), and the
+  // machine shuts down.
+  // Ruling b: the push first, so a refusal (`lost`) is said on the run too.
+  const endNotPushed = async (held, events) => {
+    const wrapped = await wrapUp({ worktree: state.worktree, session: state.session, env: process.env }).catch(() => null);
+    for (const line of wrapped?.lines ?? ['What the session committed, if anything, could not be pushed.']) say(line);
+    const lines = wrapped?.lines ?? [];
+    const refusal = lines.find((line) => line.startsWith(GIT_REFUSED));
+    const lost = wrapped === null ? '' : refusal !== undefined ? refusal.slice(GIT_REFUSED.length) : lines.some((line) => line.includes('could not be pushed, so its commits are only on this machine')) ? '' : null;
+    const why = withoutTokens(holdNotPushedReply(held.n, events, lost), pickup.token);
+    say(why);
+    const answer = await postJson(`${pickup.desk}${HEARTBEAT_PATH}`, heldRunEnd(held, pickup.start.id, why), { token: pickup.token }).catch(() => null);
+    say(endedThere(`The run of phase ${held.n}'s hold was still open on the desk`, 'the machine', answer === null ? null : answer.status));
+    const { paused: _paused, ...rest } = state;
+    write({ ...rest, ended: 'failed' });
+    await told(DONE_PATH, 'done');
+    return await shutDown('its hold could not be pushed');
   };
 
   // ALYDAS-780, after the first real machine (2 December 2026). A session
@@ -1958,7 +2012,7 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
         began = beganOf(readFileSync(String(env.ALYDASH_SANDBOX_BEGAN_FILE ?? BEGAN_FILE), 'utf8'));
       } catch {}
       await step('installing', { at: began ?? new Date() });
-      write({ v: 1, start: pickup.start.id, repository: pickup.repository, clone, worktree: worktreePath(clone, pickup.start.id), session: randomUUID(), item: pickup.start.item, budgetUsd: pickup.start.budgetUsd, skill: pickup.skill, step: 'new' });
+      write({ v: 1, start: pickup.start.id, repository: pickup.repository, clone, worktree: worktreePath(clone, pickup.start.id), session: randomUUID(), item: pickup.start.item, budgetUsd: pickup.start.budgetUsd, skill: pickup.skill, model: machineModel({ start: pickup.start, state: null }), step: 'new' });
     }
     try {
       if (state.step === 'new') {
@@ -2038,7 +2092,7 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
     // so a restart never launches a second.
     write({ ...state, step: 'launching' });
     await step('session-started');
-    const { child, exited, error } = await spawnSession({ prompt: pickup.start.prompt, session: state.session, worktree: state.worktree, env: sessionEnv, log: join(files.logs, 'session.log') });
+    const { child, exited, error } = await spawnSession({ prompt: pickup.start.prompt, session: state.session, worktree: state.worktree, env: runEnv(), log: join(files.logs, 'session.log'), model: runModel() });
     if (child === null) return await fail(`Claude Code could not be started on the machine: ${errorText(error)}`, state.session);
     write({ ...state, step: 'launched', pid: child.pid, started: await startedOf(child.pid) });
     say(`Began ${pickup.start.id} as session ${state.session} in ${state.worktree}.`);
@@ -2102,18 +2156,42 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
   // held at a question, or over. A run filed as over already is only wrapped
   // up.
   if (state.ended !== 'done' && state.ended !== 'failed') {
-    const carried = await carry({ worktree: state.worktree, session: state.session, env: sessionEnv, leaveOpen: true, holdFor: selfStopMs(env), runResumed });
+    // ALYDAS-1029, S2. A boot that follows a pause logs that the machine
+    // resumed on the run's ledger, committed and pushed, before carry can
+    // spawn Claude, and once per boot.
+    const { carried } = await resumeInOrder({
+      state,
+      held: heldPhase(ledgersIn(state.worktree)),
+      log: machineLog,
+      say: (line) => say(withoutTokens(line, pickup.token)),
+      carry: () => carry({ worktree: state.worktree, session: state.session, env: runEnv(), leaveOpen: true, holdFor: selfStopMs(env), runResumed, model: runModel() }),
+    });
     for (const line of carried.lines) say(line);
     if (afterCarry(carried.ended) === 'pause') {
       const held = heldPhase(ledgersIn(state.worktree));
-      write({ ...state, paused: { at: Date.now(), phase: held?.n ?? null } });
+      // Gate 8 (desk D-1). The hold could not be pushed at the boot after a
+      // pause for the same reason at the same phase: ended, never paused
+      // again, so the desk's pass does not start the machine for it again.
+      if (notPushedAgain({ paused: state.paused, why: carried.why ?? null, phase: held?.n ?? null })) {
+        const ledger = ledgersIn(state.worktree).find((one) => one.run?.slug === held.slug) ?? null;
+        return await endNotPushed(held, ledger === null ? [] : eventsOf(ledger.path));
+      }
+      write({ ...state, paused: { at: Date.now(), phase: held?.n ?? null, why: carried.why ?? null } });
       // Before the machine stops: every branch the session committed on goes
       // to origin, as the run's last step pushes at a hold (the run stays
       // open). So a Stop pressed while the machine is off, which deletes it,
       // loses no commit. A push that was refused is written on the run's own
       // log, where its board and its beats read it, and the machine pauses
       // all the same.
-      const pushed = await wrapUp({ worktree: state.worktree, session: state.session, env: process.env }).catch(() => null);
+      // ALYDAS-1029, S2. The pause is logged on the run's ledger and
+      // committed first, so the push carries it.
+      const { pushed } = await pauseInOrder({
+        held,
+        why: carried.why ?? null,
+        log: machineLog,
+        say: (line) => say(withoutTokens(line, pickup.token)),
+        push: () => wrapUp({ worktree: state.worktree, session: state.session, env: process.env }).catch(() => null),
+      });
       for (const line of pushed?.lines ?? []) say(line);
       const lost = pushed === null ? 'What the session committed could not be pushed before the machine paused.' : (pushed.lines.find((line) => line.includes('could not be pushed')) ?? null);
       if (lost !== null && held !== null) {

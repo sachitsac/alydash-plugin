@@ -36,7 +36,8 @@ from test_heartbeat import Listener, PROXY_VARIABLES, TOKEN_VARIABLE, URL_VARIAB
 # and never writes one.
 CREDENTIALS_VARIABLE = "ALYDASH_CREDENTIALS"
 DATA_VARIABLE = "CLAUDE_PLUGIN_DATA"
-DESK_VARIABLES = (URL_VARIABLE, TOKEN_VARIABLE, CREDENTIALS_VARIABLE, DATA_VARIABLE)
+# ALYDAS-1029, S1: and the runner's chosen model, which a Sandboxed machine sets.
+DESK_VARIABLES = (URL_VARIABLE, TOKEN_VARIABLE, CREDENTIALS_VARIABLE, DATA_VARIABLE, "ALYDASH_RUN_MODEL")
 
 
 def desk_file_name(normalised):
@@ -434,16 +435,24 @@ class CostCase(CostFixtures):
             "claude-fable-5-1": (10.00, 12.50, 20.00, 0.25, 50.00),
             "claude-haiku-4-5": (1.00, 1.25, 2.00, 0.10, 5.00),
             "claude-haiku-4-5-20251001": (1.00, 1.25, 2.00, 0.10, 5.00),
+            # ALYDAS-1029, S1 (I1): the Claude platform docs' pricing page, read 2026-12-21.
+            "claude-fable-5-2": (8.00, 10.00, 16.00, 0.20, 40.00),
+            "claude-opus-5": (5.00, 6.25, 10.00, 0.50, 25.00),
+            "claude-sonnet-5-5": (2.00, 2.50, 4.00, 0.10, 10.00),
+            "claude-haiku-5-5": (0.10, 0.125, 0.20, 0.01, 0.50),
         }
-        kinds = (("input", usage(input=1_000_000)), ("5-minute write", usage(write_5m=1_000_000)),
-                 ("1-hour write", usage(write_1h=1_000_000)), ("cache read", usage(read=1_000_000)),
-                 ("output", usage(output=1_000_000)))
+        # ALYDAS-1029, S1. A tenth of a million of each kind, times ten: a
+        # million of prompt would put Haiku 5.5 on its long tier (LONG_PRICES),
+        # and this table pins the prices every prompt up to 100,000 pays.
+        kinds = (("input", usage(input=100_000)), ("5-minute write", usage(write_5m=100_000)),
+                 ("1-hour write", usage(write_1h=100_000)), ("cache read", usage(read=100_000)),
+                 ("output", usage(output=100_000)))
         self.assertGreaterEqual(len(pipeline.PRICES), 5, "the price table is nearly empty")
         for model in pipeline.PRICES:
             self.assertIn(model, plan, f"{model} is priced in pipeline.py and pinned by nothing here")
             for (kind, one_million), price in zip(kinds, plan[model]):
                 with self.subTest(model=model, kind=kind):
-                    self.assertAlmostEqual(pipeline.price_message(model, one_million), price)
+                    self.assertAlmostEqual(pipeline.price_message(model, one_million) * 10, price)
 
     def test_two_cost_state_keys_with_one_base_are_pooled_into_one_rate(self):
         """Gate 6, C12. A session that switched context size writes both
@@ -816,6 +825,120 @@ class DeskPricesCase(CostFixtures):
         kept = os.path.join(store, desk_file_name(url))
         self.assertEqual(stat.S_IMODE(os.stat(kept).st_mode), 0o600)
         self.assertNotIn("prices", said)
+
+
+# ---------- ALYDAS-1029, S1: today's models, Haiku 5.5's long tier, and the model a session used ----------
+
+# The distinct models in this machine's 30 days of transcripts, plus Sonnet 5.5
+# (the item) and Opus 5 and Sonnet 5 (still sold), per the 2026-12-21 design.
+CURRENT_MODELS = ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+                  "claude-opus-5", "claude-sonnet-5"]
+
+
+def advised(model, use, advisor, advisor_use, mid):
+    """A main-session message whose usage carries an advisor call, as Claude
+    Code writes one: the advisor's tokens and model only in `iterations`."""
+    line = message(model, dict(use, iterations=[dict(use, type="message"),
+                                                dict(advisor_use, type="advisor_message", model=advisor)]), mid)
+    return line
+
+
+class ModelCase(CostFixtures):
+    def test_every_current_model_is_priced(self):
+        for model in CURRENT_MODELS:
+            with self.subTest(model=model):
+                self.assertIsNotNone(pipeline.price_message(model, usage(output=1_000_000)),
+                                     f"{model} has no price, so a run on it shows no cost")
+
+    def test_haiku_5_5_is_priced_at_its_long_tier_only_over_100k_of_prompt(self):
+        """The prompt is input plus cache read plus cache write. 100,000 is not
+        over; 100,001 is. Low (0.10 in, 0.50 out), long (0.50 in, 2.50 out)."""
+        at = lambda u: pipeline.price_message("claude-haiku-5-5", u)
+        # 0.1 * 0.10 + 0.1 * 0.50 = 0.06
+        self.assertAlmostEqual(at(usage(input=100_000, output=100_000)), 0.06)
+        # 0.100001 * 0.50 + 0.1 * 2.50 = 0.3000005
+        self.assertAlmostEqual(at(usage(input=100_001, output=100_000)), 0.3000005)
+        # 1 in, 60,000 read, 40,000 written: 100,001 of prompt, so long:
+        # 0.000001 * 0.50 + 0.06 * 0.05 + 0.04 * 0.625 = 0.0280005 (low would be 0.0056001)
+        self.assertAlmostEqual(at(usage(input=1, read=60_000, write_5m=40_000)), 0.0280005)
+
+    def test_the_control_a_model_with_one_tier_is_priced_alike_either_side_of_100k(self):
+        at = lambda u: pipeline.price_message("claude-opus-5-5", u)
+        # 0.1 * 4 + 0.1 * 20 = 2.40, and 0.100001 * 4 + 2.0 = 2.400004
+        self.assertAlmostEqual(at(usage(input=100_000, output=100_000)), 2.40)
+        self.assertAlmostEqual(at(usage(input=100_001, output=100_000)), 2.400004)
+
+    def test_a_desk_price_replaces_both_of_haiku_5_5_s_tiers(self):
+        """Ask 6f1d0631: a Spend price is one tuple, and it prices a long message too."""
+        desk = {"claude-haiku-5-5": (1.0, 1.25, 2.0, 0.1, 5.0)}
+        self.assertAlmostEqual(pipeline.price_message("claude-haiku-5-5", usage(input=300_000), desk), 0.30)
+
+    def test_a_calibrated_haiku_5_5_rate_does_not_price_a_long_message(self):
+        """L2. Calibration cannot be split by tier, so a model with a long tier
+        is priced per message at list even when its session has a rate."""
+        self.write_transcript([
+            message("claude-haiku-5-5", usage(input=300_000), "h1"),
+            # $10 per 1,000,000 weighted: the message would be $3.00 calibrated.
+            cost_state({"claude-haiku-5-5": {"inputTokens": 1_000_000, "outputTokens": 0,
+                                              "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0,
+                                              "costUSD": 10.0}}),
+        ])
+        # 0.3 * 0.50 = 0.15, the long tier
+        self.assertAlmostEqual(self.usage_of_one_phase()["phases"][0]["telemetry"]["cost_usd"], 0.15, places=2)
+
+    def test_the_phase_names_the_main_session_s_model_and_every_model_with_its_role(self):
+        """The main model is the main session's with the most output, even when
+        a subagent spent more on another; subagents and the advisor are listed."""
+        self.write_transcript([
+            message("claude-opus-5-5[1m]", usage(output=1_000), "m1"),
+            message("claude-haiku-5-5", usage(output=50), "m2"),
+            advised("claude-opus-5-5", usage(output=10), "claude-fable-5-2", usage(input=90_000, output=5_000), "m3"),
+        ])
+        self.write_subagent("a1", [message("claude-sonnet-5-5", usage(output=1_000_000), "s1")])
+        run = self.usage_of_one_phase()
+        t = run["phases"][0]["telemetry"]
+        self.assertEqual(t["model"], "claude-opus-5-5")
+        self.assertEqual(t["models"], [{"model": "claude-opus-5-5", "role": "main"},
+                                       {"model": "claude-haiku-5-5", "role": "main"},
+                                       {"model": "claude-sonnet-5-5", "role": "subagent"},
+                                       {"model": "claude-fable-5-2", "role": "advisor"}])
+        self.assertEqual(run["model"], "claude-opus-5-5")
+
+    def test_a_phase_with_no_main_message_names_no_model_and_the_run_keeps_the_latest(self):
+        run = {"phases": [{"n": 0, "name": "Frame"}, {"n": 1, "name": "Brainstorm"}]}
+        self.write_transcript([message("claude-sonnet-5-5", usage(output=10), "m1", at="2026-01-01T00:01:00.000Z")])
+        events = [{"ts": PHASE_START, "session": SESSION, "phase": 0, "event": "start"},
+                  {"ts": "2026-01-01T00:30:00.000Z", "session": SESSION, "phase": 0, "event": "done"},
+                  {"ts": "2026-01-01T00:31:00.000Z", "session": SESSION, "phase": 1, "event": "start"},
+                  {"ts": PHASE_END, "session": SESSION, "phase": 1, "event": "done"}]
+        pipeline.compute_usage(run, events, {})
+        self.assertEqual(run["phases"][0]["telemetry"]["model"], "claude-sonnet-5-5")
+        self.assertIsNone(run["phases"][1]["telemetry"]["model"])
+        self.assertEqual(run["model"], "claude-sonnet-5-5")
+
+    def test_the_chosen_model_is_read_from_the_runner_and_kept_when_it_is_unset(self):
+        """I2, and the lead's ruling: ALYDASH_RUN_MODEL when set; unset, the
+        ledger keeps what it had (the runner's own calls do not carry it)."""
+        os.environ["ALYDASH_RUN_MODEL"] = "claude-opus-5-5"
+        run = self.usage_of_one_phase()
+        self.assertEqual(run["chosen_model"], "claude-opus-5-5")
+        os.environ.pop("ALYDASH_RUN_MODEL")
+        pipeline.compute_usage(run, [], {})
+        self.assertEqual(run["chosen_model"], "claude-opus-5-5")
+        fresh = self.usage_of_one_phase()
+        self.assertIsNone(fresh["chosen_model"])
+
+    def test_model_name_and_the_wrong_model_sentence(self):
+        self.assertEqual(pipeline.model_name("claude-opus-5-5"), "Opus 5.5")
+        self.assertEqual(pipeline.model_name("claude-fable-5-2"), "Fable 5.2")
+        self.assertEqual(pipeline.model_name("claude-sonnet-5"), "Sonnet 5")
+        self.assertEqual(pipeline.model_name("claude-opus-5-5[1m]"), "Opus 5.5")
+        self.assertEqual(pipeline.model_name("gpt-9"), "gpt-9")
+        self.assertEqual(pipeline.wrong_model_sentence("claude-opus-5-5", "claude-sonnet-5-5"),
+                         "It ran on Sonnet 5.5, not Opus 5.5 as chosen.")
+        self.assertIsNone(pipeline.wrong_model_sentence("claude-opus-5-5", "claude-opus-5-5[1m]"))
+        self.assertIsNone(pipeline.wrong_model_sentence(None, "claude-sonnet-5-5"))
+        self.assertIsNone(pipeline.wrong_model_sentence("claude-opus-5-5", None))
 
 
 if __name__ == "__main__":

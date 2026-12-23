@@ -35,6 +35,19 @@ export const PRICES = Object.freeze({
   'claude-fable-5-1': [10.0, 12.5, 20.0, 0.25, 50.0],
   'claude-haiku-4-5': [1.0, 1.25, 2.0, 0.1, 5.0],
   'claude-haiku-4-5-20251001': [1.0, 1.25, 2.0, 0.1, 5.0],
+  // ALYDAS-1029, S4: Fable 5.2, Opus 5, Sonnet 5.5 and Haiku 5.5, as S1 added
+  // them to pipeline.py from the Claude platform docs' pricing page (2026-12-21).
+  'claude-fable-5-2': [8.0, 10.0, 16.0, 0.2, 40.0],
+  'claude-opus-5': [5.0, 6.25, 10.0, 0.5, 25.0],
+  'claude-sonnet-5-5': [2.0, 2.5, 4.0, 0.1, 10.0],
+  'claude-haiku-5-5': [0.1, 0.125, 0.2, 0.01, 0.5],
+});
+// ALYDAS-1029, S4 (S1's `LONG_PRICES`, Ask 6f1d0631: tiered). A model whose
+// price rises with a long prompt: [over, figures]. A message whose prompt
+// (input, cache read and cache write together) is over `over` tokens is
+// priced with these. A price set on the desk replaces both tiers.
+export const LONG_PRICES = Object.freeze({
+  'claude-haiku-5-5': [100_000, [0.5, 0.625, 1.0, 0.05, 2.5]],
 });
 
 const SYNTHETIC_MODEL = '<synthetic>';
@@ -85,7 +98,7 @@ export function baseModel(model, prices = PRICES) {
 export function priceMessage(model, usage, prices = PRICES) {
   const base = baseModel(model, prices);
   if (!Object.hasOwn(prices, base)) return null;
-  const price = prices[base];
+  const price = longTier(base, usage, prices) ?? prices[base];
   const split = usage?.cache_creation !== null && typeof usage?.cache_creation === 'object' ? usage.cache_creation : {};
   const hour = count(split.ephemeral_1h_input_tokens);
   const minutes = count(split.ephemeral_5m_input_tokens);
@@ -98,6 +111,17 @@ export function priceMessage(model, usage, prices = PRICES) {
       price[4] * count(usage?.output_tokens)) /
     1_000_000
   );
+}
+
+// ALYDAS-1029, S4. The long-prompt figures for a message on `base`, or null
+// when the model has one tier, the prompt is not over its threshold, or the
+// table's figures for it are the desk's (`withDeskPrices` keeps the plugin's
+// own row, the same array, for every model the desk does not name).
+function longTier(base, usage, prices) {
+  if (!Object.hasOwn(LONG_PRICES, base) || prices[base] !== PRICES[base]) return null;
+  const [over, figures] = LONG_PRICES[base];
+  const prompt = count(usage?.input_tokens) + count(usage?.cache_read_input_tokens) + count(usage?.cache_creation_input_tokens);
+  return prompt > over ? figures : null;
 }
 
 // Every token of one message: input, both halves of the cache, and output,

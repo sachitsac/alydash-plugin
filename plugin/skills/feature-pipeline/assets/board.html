@@ -49,6 +49,9 @@
   .state.done { background: var(--done-soft); color: var(--done); } .state.done::before { background: var(--done); }
   .state.active { background: var(--warn-soft); color: var(--warn); } .state.active::before { background: var(--warn); }
   .state.bad { background: var(--bad-soft); color: var(--bad); } .state.bad::before { background: var(--bad); }
+  /* ALYDAS-1029, S1. A caveat about the run, in amber ink on the page, no ground:
+     the session ran on another model than the one chosen. */
+  .caveat { margin: 0; max-width: 66ch; color: var(--warn); font-size: 14.5px; font-weight: 500; overflow-wrap: anywhere; }
 
   /* telemetry strip */
   .strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
@@ -142,6 +145,8 @@
   .norule { width: 10px; margin: 11px 0 0 3px; border-top: 1.5px solid var(--line-2); }
   ul.steps li[data-s="dropped"] .st-text { color: var(--muted); text-decoration: line-through; }
   .stepcount { font-weight: 400; color: var(--muted); margin-left: 6px; font-size: 13px; }
+  /* ALYDAS-1029, S1. Under a step list whose steps were all ticked within seconds at the end. */
+  .together { margin: 8px 0 0; color: var(--warn); font-size: 13.5px; font-weight: 500; }
   .vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .note { border-left: 3px solid var(--warn); background: var(--warn-soft); padding: 8px 14px; border-radius: 0 6px 6px 0; margin-top: 14px; font-size: 14.5px; }
   .note.bad { border-color: var(--bad); background: var(--bad-soft); }
@@ -210,6 +215,7 @@
   $('head').innerHTML =
     '<div class="crumbs"><span>feature-pipeline</span>' + (run.repo ? '<span class="mono">' + esc(run.repo) + '</span>' : '') + (run.branch ? '<span class="mono">' + esc(run.branch) + '</span>' : '') + '<span>started ' + esc(run.date) + '</span></div>' +
     '<div class="titlerow"><h1>' + esc(run.title) + '</h1><span class="state ' + headState + '">' + esc(headWord) + '</span></div>' +
+    ((run.model_words || {}).wrong ? '<p class="caveat">' + esc(run.model_words.wrong) + '</p>' : '') +
     (run.goal ? '<p class="lede">' + rich(run.goal) + '</p>' : '');
 
   // ALYDAS-173, S6. The short version: what happened, where it stands, and
@@ -235,6 +241,8 @@
     ['Cost', usd(T.cost_known ? T.cost_usd : null), T.session_cost_usd != null ? usd(T.session_cost_usd) + ' whole session' + (T.sessions && T.sessions.length > 1 ? 's' : '') : (T.cost_note || '')],
     ['Agents', String(T.agents || 0), 'dispatched across phases']
   ];
+  // ALYDAS-1029, S1. The model the session used, read from its usage.
+  if (run.model_words) tiles.push(['Model', run.model_words.name, run.model_words.wrong ? 'not the one chosen' : 'the main session\u2019s']);
   $('strip').innerHTML = tiles.map(function (t) { return '<div class="tile"><div class="v">' + esc(t[1]) + '</div><div class="k">' + esc(t[0]) + '</div>' + (t[2] ? '<div class="s">' + esc(t[2]) + '</div>' : '') + '</div>'; }).join('');
 
   // rail + panels
@@ -296,7 +304,8 @@
           var mark = s === 'dropped' ? 'norule' : 'tick';
           return '<li data-s="' + s + '"><span class="' + mark + '" aria-hidden="true"></span><span><span class="vh">' + STEP_WORDS[s] + '</span><span class="st-text">' +
             esc(x.text) + '</span>' + (x.sub ? '<span class="sub">' + esc(x.sub) + '</span>' : '') + '</span></li>';
-        }).join('') + '</ul>';
+        }).join('') + '</ul>' +
+        (p.ticked_together ? '<p class="together">Steps ticked together at the end</p>' : '');
     }
     h += section('What the numbers mean', p.numbers, function (x) { return '<b>' + esc(x.figure) + '</b>' + (x.means ? ' ' + esc(x.means) : ''); });
     h += section('What was weighed', p.options, function (x) { return '<span class="verdict">' + (x.chosen ? 'Chosen' : 'Not chosen') + '</span> <b>' + esc(x.name) + '</b>' + (x.why ? '<span class="sub">' + esc(x.why) + '</span>' : ''); });

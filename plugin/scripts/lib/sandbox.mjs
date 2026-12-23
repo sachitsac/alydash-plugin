@@ -27,7 +27,7 @@
 
 import { isAbsolute } from 'node:path';
 import { REPLY_LINE_MAX, STATES_BUDGET } from './session.mjs';
-import { claudeEnv, startOf } from './runner.mjs';
+import { DEFAULT_MODEL, PIPELINE_SCRIPT, claudeEnv, modelOr, startOf } from './runner.mjs';
 import { WRAP_UP_FOLLOWS } from './carry-on.mjs';
 import { withoutSecrets } from './wrap-up.mjs';
 import { withoutEscapes, withoutTokenShapes } from './scrub.mjs';
@@ -116,7 +116,7 @@ export const DONE_PATH = '/api/runner/sandboxed/done';
 // What a run's token holds, as the desk mints it (runner-sandboxed's
 // pickup.ts RUN_TOKEN_SCOPES; tests/sandboxed-token-posts-evidence.test.ts
 // holds the two to each other).
-export const RUN_TOKEN_SCOPES = Object.freeze(['heartbeat:AgentSession', 'raise:Ask', 'read:WorkItem', 'attach:Attachment', 'tick:Criterion']);
+export const RUN_TOKEN_SCOPES = Object.freeze(['heartbeat:AgentSession', 'raise:Ask', 'read:WorkItem', 'attach:Attachment', 'tick:Criterion', 'read:Run']);
 
 const REPOSITORY_NAME = /^[A-Za-z0-9_-]+\/[A-Za-z0-9._-]+$/;
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -183,9 +183,134 @@ export function stateOf(fileText) {
     typeof state.clone === 'string' &&
     typeof state.worktree === 'string' &&
     typeof state.session === 'string' &&
+    (state.model === undefined || typeof state.model === 'string') &&
     STEPS.includes(state.step);
   return whole ? { kind: 'ok', state } : { kind: 'corrupt' };
 }
+
+// ALYDAS-1029, S2 (design D1). The model a machine launches and resumes its
+// session on: the start's, else the one its state file kept (a resume whose
+// pickup names none), else DEFAULT_MODEL. A machine never launches without one.
+export function machineModel({ start, state }) {
+  return modelOr(start?.model) ?? modelOr(state?.model) ?? DEFAULT_MODEL;
+}
+
+// The name the spawned session is told its model by.
+export const RUN_MODEL = 'ALYDASH_RUN_MODEL';
+// The session's environment with its model, set last, so a value the unit's
+// environment held never stands in its place.
+export const withRunModel = (env, model) => ({ ...env, [RUN_MODEL]: model });
+
+// ALYDAS-1029, S2 (design D4, criterion 4). The pipeline's own command that
+// logs a machine's pause or resume on the run's ledger, commits the run's
+// board files and pushes them (the skill's `log --kind paused|resumed
+// --commit`), for the phase the run waits at.
+// ALYDAS-1029, Gate 6: `why`, when given, is the line's words in place of
+// "machine <kind>".
+export function machineLogArgs(held, kind, why = null) {
+  return [PIPELINE_SCRIPT, '--root', held.root, 'log', held.slug, why ?? `machine ${kind}`, '--kind', kind, '--commit'];
+}
+
+// ALYDAS-1029, Gate 6 (the lead's ruling (a)). The pipeline's `hold` exits
+// NOT_PUSHED when origin's branch could not be made to show the hold: it
+// does not wait. A machine pauses on it as on a wait cut short, with this
+// line on the ledger, and its own pause push (which holds the run's
+// credential) carries the board to origin. Nothing is asked on the desk, so
+// the desk's pass starts the machine again, and that boot runs `hold` again
+// (the session is not run): it pushes before it waits.
+//
+// Gate 8 (desk D-1). When that `hold` cannot push either, at the same phase,
+// the machine does not pause a second time (`notPushedAgain`): the run the
+// item opens is ended with `holdNotPushedReply` (`heldRunEnd`) and the desk
+// is told done, so a person reads why and the machine is not started again.
+export const HOLD_NOT_PUSHED_EXIT = 7;
+export const HOLD_NOT_PUSHED = 'The hold could not be pushed, so the machine paused.';
+
+// Whether a carry that ended `why` at `phase` follows a pause the state file
+// kept for the same reason at the same phase.
+export function notPushedAgain({ paused, why, phase }) {
+  return why === HOLD_NOT_PUSHED && paused?.why === HOLD_NOT_PUSHED && phase !== null && phase !== undefined && paused?.phase === phase;
+}
+
+// The ended beat for the run the pipeline beats for the held ledger (its
+// slug, as pipeline.py beat_body names it, and its agent, AGENT_NAME there),
+// with `reply` as the run's last reply: that is the run the item opens, and
+// the page says the start's ending there once every run of it has ended.
+const PIPELINE_AGENT = 'feature-pipeline';
+export function heldRunEnd(held, start, reply) {
+  return { run: held.slug, agent: PIPELINE_AGENT, statusLine: oneLine(`Phase ${held.n} · ended: the hold could not be pushed`), start, ended: true, reply };
+}
+
+// The words the pipeline's `hold` puts before git's reason on the run's log
+// (pipeline.py say_hold_not_pushed).
+const NOT_PUSHED_SAID = 'so origin does not show it held: ';
+// The run's last reply when it is ended so: the reason from the pipeline's
+// last line of it on the run's log for phase `n` (`events`, the ledger's
+// events), else that none was recorded.
+//
+// Gate 8 (desk D-1, the lead's ruling b). `lost`, when the machine's own push
+// was refused as well: git's reason (`wrapUp`'s "git refused the push" line,
+// its secrets out), or '' when it gave none. The commits only on the machine
+// go with it at the done, so the reply says so. The whole is held to the
+// reply's REPLY_MAX code points, each reason cut to its share, so neither
+// part is lost to the other.
+export const REPLY_MAX = 280;
+const LOST_SAID = ' Its last commits could not be pushed either, so they are lost with the machine: ';
+const cutTo = (text, max) => {
+  const points = [...text];
+  return points.length <= max ? text : `${points.slice(0, Math.max(0, max - 1)).join('')}…`;
+};
+export function holdNotPushedReply(n, events, lost = null) {
+  const note = (events ?? []).filter((event) => event?.phase === n && event.event === 'wrong' && typeof event.note === 'string' && event.note.includes(NOT_PUSHED_SAID)).at(-1)?.note ?? null;
+  const reason = (note === null ? '' : oneLine(note.slice(note.indexOf(NOT_PUSHED_SAID) + NOT_PUSHED_SAID.length))) || 'no reason was recorded.';
+  const opening = `The run stopped because its hold at phase ${n} could not be pushed to origin: `;
+  if (lost === null) return cutTo(`${opening}${reason}`, REPLY_MAX);
+  const refused = oneLine(lost) || 'git gave no reason.';
+  const room = REPLY_MAX - [...opening].length - [...LOST_SAID].length - 1;
+  const half = Math.floor(room / 2);
+  const cut = cutTo(reason, Math.max(half, room - [...refused].length));
+  const first = /[.!?…]$/.test(cut) ? cut : `${cut}.`;
+  return `${opening}${first}${LOST_SAID}${cutTo(refused, room + 1 - [...first].length)}`;
+}
+
+// The one line said when that command failed. It never stops the pause or
+// the resume.
+export function machineLogFailed(kind, err) {
+  const last = String(err ?? '').split('\n').map((line) => line.trim()).filter((line) => line !== '').at(-1) ?? 'it said nothing';
+  return oneLine(`The machine could not record on the run's ledger that it ${kind}: ${last}`);
+}
+
+// A pause, in order: the line logged and committed, then the push, so the
+// pushed branch says the machine paused. `log(args)` runs the pipeline and
+// answers `{ ok, err }`; `push()` is the run's push. With no phase held
+// there is no run to log on, and only the push is made.
+// `say` is told the line, when there is one, before the push.
+// ALYDAS-1029, Gate 6. `why` names the pause on its line (HOLD_NOT_PUSHED);
+// and a line committed whose own push failed (the pipeline's exit
+// NOT_PUSHED) is not a failure here, since the push that follows carries it.
+export async function pauseInOrder({ held, log, push, say = () => {}, why = null }) {
+  const line = held === null ? null : await logged(log, held, 'paused', why, true);
+  if (line !== null) say(line);
+  return { line, pushed: await push() };
+}
+
+// A boot that follows a pause (its state file records one), in order: the
+// line logged and committed, then carry, which may spawn Claude. Once per
+// boot, so the two never write the checkout at once.
+export async function resumeInOrder({ state, held, log, carry, say = () => {} }) {
+  const line = state?.paused !== undefined && state?.paused !== null && held !== null ? await logged(log, held, 'resumed') : null;
+  if (line !== null) say(line);
+  return { line, carried: await carry() };
+}
+
+const logged = async (log, held, kind, why = null, pushFollows = false) => {
+  try {
+    const answer = await log(machineLogArgs(held, kind, why));
+    return answer?.ok || (pushFollows && answer?.code === HOLD_NOT_PUSHED_EXIT) ? null : machineLogFailed(kind, answer?.err);
+  } catch (error) {
+    return machineLogFailed(kind, error instanceof Error ? error.message : '');
+  }
+};
 
 // The reason a start is failed with on a machine that was given no Claude
 // sign-in: the stack's secret is empty, or could not be read or carried.

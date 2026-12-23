@@ -66,6 +66,21 @@ full size) under a fixed policy, so write it to fit:
 Open it from disk in a browser before recording it; a page that needs a local
 server or a file beside it shows blank in the desk.
 
+### Rendering on a machine
+
+On a machine (`ALYDASH_RUN_START` set), the screenshots the hold asks about are
+taken from a route in the running desk (`pnpm dev`, as `sandbox-setup.sh`
+starts it), with the desk's own font and shell, not from a static render. Say
+where they were taken before the hold, which refuses without it there:
+
+```
+python3 "$PIPE" note <slug> 2 --render desk
+python3 "$PIPE" note <slug> 2 --render elsewhere --render-differs "static HTML, fallback fonts, no shell"
+```
+
+With `elsewhere`, the question the person sees ends "Rendered outside the
+desk: <what differs>", so the difference is said, not found.
+
 ## Shape B - in-app variants
 
 The route stays; only the rendered subtree swaps on `?variant=`. Keep data

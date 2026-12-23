@@ -16,13 +16,16 @@ export const RUNNER_NOT_RUNNING: string;
 export function runnerStarted(appName: string, desk: string): string;
 export function runnerAlready(appName: string, desk: string): string;
 
-export type TakenStart = { id: string; kind: 'start' | 'resume'; prompt: string; item: string; budgetUsd: number | null };
+export type TakenStart = { id: string; kind: 'start' | 'resume'; prompt: string; item: string; budgetUsd: number | null; model: string | null };
+// ALYDAS-1029, S2: the model a Sandboxed session runs on when none is named.
+export const DEFAULT_MODEL: 'claude-opus-5-5';
+export function modelOr(value: unknown): string | null;
 
 export function holdsRunnerScope(entry: { scopes?: unknown } | null | undefined): boolean;
 export function repoKey(repo: string): string;
 export function startOf(json: unknown): TakenStart | null;
 export function worktreePath(root: string, startId: string): string;
-export function claudeArgs(prompt: string, sessionId: string): string[];
+export function claudeArgs(prompt: string, sessionId: string, model?: string | null): string[];
 // ALYDAS-711: the session's environment is a named list.
 export const SESSION_ENV: readonly string[];
 export const REFUSED_ENV: readonly string[];
@@ -45,7 +48,7 @@ export function claimEnds(reply: { status: number } | null | undefined): boolean
 
 // ALYDAS-127, S7 (Ask 79e3e335, runner-waits): waiting at a hold, then resuming.
 export const PIPELINE_SCRIPT: string;
-export function resumeArgs(prompt: string, sessionId: string): string[];
+export function resumeArgs(prompt: string, sessionId: string, model?: string | null): string[];
 export type HeldPhase = { root: string; slug: string; n: number; attempt: number };
 export function heldPhase(ledgers: ReadonlyArray<{ path: string; run: unknown }> | null | undefined): HeldPhase | null;
 export type HoldOutcome = 'closed' | 'sent-back' | 'unanswered';

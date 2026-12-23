@@ -83,12 +83,17 @@ python3 "$PIPE" table <slug> <n> --columns "Slice,Red pasted,State" --row "S1|64
 python3 "$PIPE" story <slug> --term "S1=the first slice"      # every code the run uses
 python3 "$PIPE" phase <slug> <n> done | failed | blocked | skipped --note "<reason>"   # done (and hold) is refused while a step is still todo: tick it or drop it
 python3 "$PIPE" hold  <slug> <n>        # done through a person: checks, blocked, a question on the desk, waits; run in the background
-                                        # exits 0 answered (Approve or a variant closes it; sent back reopens it, and the next hold asks afresh), 3 stop or expired, 4 no desk or one without runs (ask in chat), 5 read-back refused
+                                        # exits 0 answered (Approve or a variant closes it; sent back reopens it, and the next hold asks afresh), 3 stop or expired, 4 no desk or one without runs (ask in chat), 5 read-back refused, 7 not pushed (hold again once the push works)
 python3 "$PIPE" hold  <slug> <n> --question "<one line>"      # what the person is asked, up to 200 characters; default names the phase
 python3 "$PIPE" hold  <slug> <n> --force "<reason>"           # hold even when the desk could not open a recorded file; recorded on the board
 PIPELINE_HOLD_INTERVAL=0.2 python3 "$PIPE" hold <slug> <n>    # tests only: beat and read back every 0.2 s, not every 20 s and 30 s
 python3 "$PIPE" wait  <slug>            # after exit 6 (over budget): beats until a person extends it (0) or ends the run (3); run in the background
 python3 "$PIPE" log   <slug> "<what happened>" --kind decision|escalated|dispatched|landed   # mid-phase
+python3 "$PIPE" log   <slug> "machine paused" --kind paused --commit    # the runner's: the line committed with the run's board files alone, and pushed; exit 2 when the commit fails, 7 when the push fails twice
+python3 "$PIPE" phase <slug> 4 done --ruled "<the run's ruling>"   # a desk-started run only: Gate 4 closed over a NOT CONFIRMED verdict, the ruling logged as a decision, no amber
+python3 "$PIPE" tick                    # the plugin watcher's: the live run's board files committed (empty when unchanged) and pushed once origin's branch is 8 minutes old (an unpushed commit is pushed, not ticked over); no event
+python3 "$PIPE" note  <slug> <n> --render desk      # Phase 2 and Gate 7 on a machine: the screens were taken from a route in the running desk
+python3 "$PIPE" note  <slug> <n> --render elsewhere --render-differs "<what differs>"   # taken outside it: the hold's question ends "Rendered outside the desk: <what differs>"
 python3 "$PIPE" reply <slug> <message-id> "<your answer>"   # answer a message from the desk; filed under it on the run's page
 python3 "$PIPE" propose <slug> --plan <file.json>   # a proposal with its screenshots, read from disk with the run's desk credential; prints each image id and the Ask id
 python3 "$PIPE" proposal <slug> <ask-id>   # that proposal read back (read_proposal reads only its own token's): state, lines, images
@@ -101,7 +106,41 @@ of it: `references/board.md` § Writing for the reader.
 
 Every write lands in the run log with a timestamp, so the board replays the
 run without the transcript. Log the user's rulings and escalations yourself;
-agent dispatches and landings are derived from the transcript.
+agent dispatches and landings are derived from the transcript. A ruling taken outside a hold, in chat or on an Ask, is logged with `log --kind decision` even when the design doc records it: the run log is what the desk shows.
+
+Start a phase (`phase <slug> <n> start`) before its work begins, and tick
+each step as it finishes, not all at the end: the board and the desk mark a
+phase whose steps were all ticked within seconds of each other with "Steps
+ticked together at the end".
+
+On a machine (`ALYDASH_RUN_START` set), a Phase 2 or Gate 7 render is a
+screenshot of a route in the running desk, with its own font and shell, and
+`note --render` records where it was taken before `hold 2` or `hold 7`, which
+refuse without it there. Gate 7 is not held by default, so
+`phase <slug> 7 done` there refuses without it too, and its `--force` does not
+go past it. A hold commits the run's board files alone and
+pushes them before it waits, and again when it is answered, so the branch on
+origin shows the run held; the runner records a pause and a resume with
+`log --commit`.
+
+A desk-started run has nobody at the keyboard to rule on a NOT CONFIRMED
+verdict at Gate 4, so it never closes the gate with `--force`, which says a
+person ruled. It rules itself, `phase <slug> 4 done --ruled "<the run's
+ruling>"`, which logs the ruling as one decision in Gate 4 and closes it with
+no amber, or it holds Gate 4 for a person with `hold <slug> 4`, which asks
+naming the verdict, and whose Approve is the logged decision. Gate 4's
+refusal there names those two ways, never `--force`. `--ruled` goes
+past that check alone: any other problem refuses it by name, a decision logged
+by hand does not count, a hold's Ask still open refuses it (wait with
+`hold <slug> 4`), and outside a desk-started run it is refused, pointing
+at `--force`. In a desk-started run every phase event also commits the run's
+board files before its push, and the alydash plugin's watcher runs `tick`
+every minute (never two at once), which commits them (an empty commit only when nothing changed and nothing is
+unpushed) and pushes once origin's copy of the branch is 8 minutes old, so a
+failed push is tried again at the next tick, writing no event; a refused push
+says origin stays at its last commit until the branch's pre-push passes; it skips mid-merge,
+rebase or cherry-pick, with git's index locked, with no live run on the branch,
+and at Phase 9. So git alone never mistakes a long build phase for a dead run.
 
 `phase ... done` runs the artifact checks for that phase (`check` shows them)
 and refuses to close on a missing plain line, a step still todo, a missing artifact, a task report with no red output,
@@ -151,6 +190,9 @@ commit only once origin has it. A refused call sends nothing; `table`,
 `defer` and `set` send nothing and arrive with the next beat. A branch is pushed only
 when origin's default branch is known (`origin/HEAD`, or origin says it) and
 is not that branch, main or master; otherwise one stderr line says why not.
+When neither says the default, the line names the branches origin has, or
+that origin could not be reached, and
+`git fetch origin && git remote set-head origin <its default branch>` sets it.
 A desk from before ALYDAS-225, October 2026, refuses a beat that carries a
 dropped step, and every beat after it while the step stays dropped, so drop a
 step only on a desk that already knows the state.
@@ -300,6 +342,13 @@ What the exit code means, and what to do next:
 - **5**, the desk refused to read the answer back. Tell the user the desk
   refused and the phase is still waiting for them, ask them in chat, then close
   it the same way: `phase <slug> <n> done --force "<their ruling>"`.
+- **7**, not pushed: origin's branch does not show the hold, because the push
+  failed twice (a hook, a rejection or the 60 s limit), either of the branch
+  before anything was asked or of the hold's own commit after. Hold did not
+  wait; stderr and the run log say why. Make the push work, then run
+  `hold <slug> <n>` again: it reads back the Ask already raised and pushes
+  before it waits. `hold <slug> <n> --force "<reason>"` waits anyway, for a
+  ruling the user gave.
 
 The answer and its note land in the run log as a decision.
 

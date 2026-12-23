@@ -7,6 +7,7 @@ the JSON and never hand-edited.
 
   pipeline.py init   <slug> --title T --goal G [--repo R] [--branch B] [--hold 2|2,8|none] [--root docs/superpowers]
   pipeline.py phase  <slug> <n> start|done|failed|skipped|blocked [--note ...] [--force "reason"]
+  pipeline.py phase  <slug> 4 done --ruled "ruling"   (a desk-started run: its own ruling on a NOT CONFIRMED verdict)
   pipeline.py note   <slug> <n> [--plain P] [--scene S] [--summary S] [--next N] [--decided X]... [--measured X]...
                                 [--backstory B] [--fixed-means X]... [--wont-change X]...  (these three: phase 0)
                                 [--wrong X]... [--overruled X]... [--produced PATH[=note]]...
@@ -26,6 +27,7 @@ the JSON and never hand-edited.
   pipeline.py render <slug>                      (writes the board HTML)
   pipeline.py hold   <slug> <n> [--question Q]    (phase n done through a person on the desk: blocked, asked, waits)
   pipeline.py status <slug> [n]                  (the boundary block to paste)
+  pipeline.py tick                               (a desk-started run's board files to origin once origin's branch is 8 minutes old; no event)
   pipeline.py check  <slug> <n>                  (artifact checks for closing phase n)
   pipeline.py propose  <slug> --plan <file.json>   (a proposal and its screenshots, read from disk, with the run's desk credential)
   pipeline.py proposal <slug> <ask-id>             (that proposal read back: its state, its lines, its images)
@@ -399,43 +401,119 @@ def origin_default():
                 return ref[len("ref: refs/heads/"):]
     return None
 
-def push_branch():
-    """Push HEAD to origin under the branch's own name, when that is safe; never raises."""
+def push_target():
+    """The branch `push_branch` would push HEAD to, or None when it quietly
+    would not (no origin, a detached HEAD, a branch never pushed, origin's
+    default). Raises NotPushed, carrying the branch, when origin's default
+    cannot be named. ALYDAS-1029, S1: also what decides whether the run's board
+    files are committed (`commit_board`), so the two never disagree."""
+    remotes = git_here("remote")
+    if remotes.returncode != 0 or "origin" not in remotes.stdout.split():
+        return None
+    branch = git_here("branch", "--show-current").stdout.strip()
+    if not branch or branch in NEVER_PUSHED:
+        return None
+    default = origin_default()
+    if default is None:
+        # Gate 8, security F5: a default branch nobody can name might be
+        # this one, and pushing it could be a deploy.
+        refused = NotPushed(default_unknown_reason())
+        refused.branch = branch
+        raise refused
+    return None if branch == default else branch
+
+# ALYDAS-1029, Gate 8 K-5. `git remote set-head origin --auto` asks origin the
+# question origin_default already asked, so it fails wherever this is said;
+# naming the branch works once origin's copy of it is fetched.
+SET_HEAD_ADVICE = "`git fetch origin && git remote set-head origin <its default branch>` sets it"
+DEFAULT_BRANCHES_SHOWN = 5
+
+def default_unknown_reason():
+    """Why origin's default branch is not known, after origin_default found
+    none: origin could not be reached (git's own last words), or it was and
+    names no HEAD (the branches it has, so the person can name the default).
+    The pipeline never picks one itself (security F5)."""
+    try:
+        heads = git_here("ls-remote", "--heads", "origin", timeout=PUSH_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return f"origin's default branch is not known: origin could not be reached (git ls-remote timed out); {SET_HEAD_ADVICE}"
+    if heads.returncode != 0:
+        said = [line.strip() for line in heads.stderr.splitlines() if line.strip()]
+        # A URL's user and password, which a token can be, are taken out.
+        why = re.sub(r"(://)[^/\s@']+@", r"\1", said[0]) if said else f"git ls-remote exited {heads.returncode}"
+        return f"origin's default branch is not known: origin could not be reached ({why}); {SET_HEAD_ADVICE}"
+    names = [line.partition("\trefs/heads/")[2] for line in heads.stdout.splitlines() if "\trefs/heads/" in line]
+    has = ", ".join(names[:DEFAULT_BRANCHES_SHOWN]) + (", ..." if len(names) > DEFAULT_BRANCHES_SHOWN else "")
+    return (f"origin's default branch is not known (no origin/HEAD, and origin's HEAD names no branch"
+            f"{'; origin has ' + has if has else ''}); {SET_HEAD_ADVICE}")
+
+def try_push():
+    """`push_branch`'s push, saying nothing. Answers None when it pushed, or
+    when there is nothing it would push (no origin, a detached HEAD, a branch
+    never pushed, origin's default), else (branch, reason). ALYDAS-1029,
+    Gate 6: the reason keeps what origin said (its `remote:` lines), not only
+    git's closing "failed to push some refs"."""
     branch = ""
     try:
-        remotes = git_here("remote")
-        if remotes.returncode != 0 or "origin" not in remotes.stdout.split():
-            return
-        branch = git_here("branch", "--show-current").stdout.strip()
+        try:
+            branch = push_target()
+        except NotPushed as e:
+            branch = e.branch
+            raise
         if not branch:
-            return
-        if branch in NEVER_PUSHED:
-            return
-        default = origin_default()
-        if default is None:
-            # Gate 8, security F5: a default branch nobody can name might be
-            # this one, and pushing it could be a deploy.
-            reason = ("origin's default branch is not known (no origin/HEAD, and git ls-remote --symref "
-                      "origin HEAD did not say); `git remote set-head origin --auto` sets it")
-            raise NotPushed(reason)
-        if branch == default:
-            return
+            return None
         sha = head_commit()
         out = git_here("push", "origin", f"HEAD:refs/heads/{branch}", timeout=PUSH_TIMEOUT_S)
         if out.returncode == 0:
             if sha:
                 PUSHED.add(sha)
-            return
+            return None
         said = [line.strip() for line in out.stderr.splitlines() if line.strip()]
-        reason = said[-1] if said else f"git push exited {out.returncode}"
+        remote = [line[len("remote:"):].strip() for line in said
+                  if line.startswith("remote:") and line[len("remote:"):].strip()]
+        reason = "; ".join(remote[-3:] + said[-1:]) if said else f"git push exited {out.returncode}"
     except NotPushed as e:
         reason = str(e)
     except subprocess.TimeoutExpired:
         reason = f"git push took longer than {PUSH_TIMEOUT_S}s"
     except (OSError, subprocess.SubprocessError) as e:
         reason = f"{type(e).__name__}: {e}"
-    print(f"pipeline: {printable(branch or 'the branch')} was not pushed, so the desk may not find this commit: "
-          f"{printable(reason)}", file=sys.stderr)
+    return branch or "the branch", reason
+
+def not_pushed_line(failed):
+    """The one stderr line for what `try_push` answered when it failed."""
+    branch, reason = failed
+    return (f"pipeline: {printable(branch)} was not pushed, so the desk may not find this commit: "
+            f"{printable(reason)}")
+
+def push_branch():
+    """Push HEAD to origin under the branch's own name, when that is safe; never
+    raises. A failure is one line on stderr. Answers what `try_push` did."""
+    failed = try_push()
+    if failed:
+        print(not_pushed_line(failed), file=sys.stderr)
+    return failed
+
+def push_landed():
+    """ALYDAS-1029, Gate 6 (criterion 4). None when origin's branch has HEAD's
+    commit (pushed by this process, or under `refs/remotes/origin/<branch>`
+    already), or when the branch is one the pipeline never pushes; else
+    pushed, and tried once more if that failed, and (branch, reason) when
+    both failed. Says nothing: the caller says it once."""
+    sha = head_commit()
+    if sha and sha in PUSHED:
+        return None
+    try:
+        branch = push_target()
+        if not branch:
+            return None
+        if sha and git_here("merge-base", "--is-ancestor", sha, f"refs/remotes/origin/{branch}").returncode == 0:
+            return None
+    except NotPushed as e:
+        return e.branch, str(e)
+    except (OSError, subprocess.SubprocessError) as e:
+        return "the branch", f"{type(e).__name__}: {e}"
+    return try_push() and try_push()
 
 # ---------- ALYDAS-206: hold checks the desk can open what it asks about ----------
 #
@@ -1161,12 +1239,19 @@ def cmd_init(a):
     refresh(path)
     print(path)
 
-def refuse_unclosable(path, run, n, held=False):
+def refuse_unclosable(path, run, n, held=False, ruled=False):
     """Exit 2 when phase n's artifact checks fail, saying what is missing: in
     words on the run log, and with the command to type on stderr. Shared by
-    `phase n done` and `hold` (ALYDAS-175, S2). `held` is the hold's call."""
+    `phase n done` and `hold` (ALYDAS-175, S2). `held` is the hold's call.
+    ALYDAS-1029, wave 3: in a desk-started run, a hold or a `--ruled` close
+    goes past Gate 4's NOT CONFIRMED check when it is the only problem, never
+    logging its words; answers that problem when it went past it, else None."""
     problems = run_checks(run, n)
     say_ui_gate_notices(run, n, sys.stderr)
+    passed = None
+    if (held or ruled) and beat_start() is not None:
+        passed = next((problem for problem in problems if problem.key == UNCONFIRMED), None)
+        problems = [problem for problem in problems if problem.key != UNCONFIRMED]
     if problems:
         # Gate 8, ST-1. The log says what is missing in words; the command
         # line to type goes to stderr below, for the agent.
@@ -1177,9 +1262,19 @@ def refuse_unclosable(path, run, n, held=False):
         # only, never these, so a hold does not offer it.
         if held:
             print(f"fix them, then run hold {run['slug']} {n} again.", file=sys.stderr)
+        elif ruled:
+            print("--ruled rules on the NOT CONFIRMED verdict and nothing else: fix them first.", file=sys.stderr)
+        elif beat_start() is not None and any(problem.key == UNCONFIRMED for problem in problems):
+            # ALYDAS-1029, Gate 8 K-1. A desk-started run has nobody to rule
+            # with --force, which says a person did: the way out is its own
+            # ruling or a hold.
+            others = "fix the rest, then " if len(problems) > 1 else ""
+            print(f"{others}rule on the NOT CONFIRMED verdict with phase {run['slug']} 4 done --ruled \"<the run's "
+                  f"ruling>\", or hold for a person with hold {run['slug']} 4.", file=sys.stderr)
         else:
             print("fix them, or pass --force \"reason\" to close anyway (recorded on the board).", file=sys.stderr)
         sys.exit(2)
+    return passed
 
 def say_ui_gate_notices(run, n, to):
     """ALYDAS-223, Gate 6. Beside Phase 8's check, passed or refused: what the
@@ -1226,16 +1321,56 @@ def refuse_skipped_review(run):
                         f"the board)."), file=sys.stderr)
         sys.exit(2)
 
+def refuse_unruled(a, path, run):
+    """ALYDAS-1029, wave 3. Exit 2 when `--ruled` cannot close the phase: not
+    with --force, not blank, only on `4 done`, only in a desk-started run (a
+    person at the keyboard rules with --force), only over a NOT CONFIRMED
+    verdict, only when that is the phase's one problem, and not while Gate
+    4's hold has an Ask open on the desk."""
+    if a.force:
+        die("give --ruled or --force, not both: --ruled is the run's own ruling, --force a person's", 2)
+    if not plain(a.ruled, None):
+        die('--ruled needs the ruling, in words: phase <slug> 4 done --ruled "<the run\'s ruling>"', 2)
+    if a.n != 4 or a.event != "done":
+        die(f"--ruled closes Gate 4 over a NOT CONFIRMED verdict, and nothing else: phase {a.n} {a.event} has "
+            f"no verdict to rule on", 2)
+    if beat_start() is None:
+        die(f"--ruled is for a run started from the desk, where nobody is at the keyboard; here a person rules: "
+            f"ask them, then close with phase {a.slug} 4 done --force \"<their decision>\"", 2)
+    # Gate 6 of wave 3 (lead's ruling): a run that asked a person does not
+    # rule over the question while it is open. A send-back's hold keeps no Ask.
+    gate = phase_of(run, 4)
+    if waits_on_a_hold(gate) and gate["hold"].get("ask"):
+        die(f"Gate 4's hold asked on the desk and has no answer yet, so the run does not rule over the question: "
+            f"wait for the answer with hold {a.slug} 4", 2)
+    if refuse_unclosable(path, run, 4, ruled=True) is None:
+        die(f"Gate 4 has no NOT CONFIRMED verdict waiting, so there is nothing to rule on: close it with "
+            f"phase {a.slug} 4 done", 2)
+
 def cmd_phase(a):
     path = find_run(a.slug, a.root)
     run = load(path)
     phase_of(run, a.n)
     # The checks and the plain line first (a holding phase needs them too, and
     # `hold` runs the same ones), then the hold: no hand close, no start past it.
-    if a.event == "done" and not a.force:
+    if a.ruled is not None:
+        refuse_unruled(a, path, run)
+    elif a.event == "done" and not a.force:
         refuse_unclosable(path, run, a.n)
+    # ALYDAS-1029, Gate 8 K-3. Gate 7 is not held by default, so on a machine
+    # its close asks for the render record a hold would; --force does not go
+    # past it, as at hold 7, since `--render elsewhere` always says what differs.
+    if a.event == "done" and a.n == 7:
+        refused = render_refusal(a.slug, 7, phase_of(run, 7), machine=beat_start() is not None, resuming=False,
+                                 then=f"then close it again with phase {a.slug} 7 done")
+        if refused:
+            die(refused, 2)
     if not a.force:
         refuse_unheld(run, a.n, a.event)
+    if a.ruled is not None:
+        # The ruling is the decision the run logged, in Gate 4, before the
+        # close: the desk's log reads it where the verdict was.
+        log_event(path, 4, "decision", f"Ruled by the run on a NOT CONFIRMED verdict: {plain(a.ruled, None)}"[:LOG_NOTE_MAX])
     if a.event == "skipped" and not a.note:
         die("skipping needs --note with the reason; it is shown on the board")
     # ALYDAS-223, S2. `skipped` runs no check, so Phase 8's review, the UI gate
@@ -1243,6 +1378,28 @@ def cmd_phase(a):
     if a.event == "skipped" and a.n == 8 and not a.force:
         refuse_skipped_review(run)
     over_budget(stamp_phase(path, a.n, a.event, a.note, a.force))
+
+def tick_time(step):
+    """ALYDAS-1029, S1 (I2, criterion 7). A step turned done or dropped keeps
+    the UTC time it was ticked, written once and never rewritten."""
+    if step_state(step) in ("done", "dropped") and not step.get("at"):
+        step["at"] = now_iso()
+
+def ticked_together(steps):
+    """ALYDAS-1029, S1 (I3). True when a phase's steps were all ticked at once at
+    the end: at least 3 steps, every one done or dropped with a tick time, and
+    the first and last tick at most 15 seconds apart. A step with no time (an
+    older ledger) makes it false. Pure."""
+    steps = [s for s in steps or [] if isinstance(s, dict)]
+    if len(steps) < 3 or any(step_state(s) not in ("done", "dropped") for s in steps):
+        return False
+    times = [parse_ts(s.get("at")) if isinstance(s.get("at"), str) else None for s in steps]
+    if any(t is None for t in times):
+        return False
+    return (max(times) - min(times)).total_seconds() <= TICKED_TOGETHER_S
+
+# I3: the most seconds between the first and the last tick of steps ticked together.
+TICKED_TOGETHER_S = 15
 
 def next_step_up(p, after=-1):
     """ALYDAS-225, K3. A running phase always has a step doing: when none is,
@@ -1260,12 +1417,15 @@ def next_step_up(p, after=-1):
             return i
     return None
 
-def stamp_phase(path, n, event, note=None, force=None, finish_step=None, waiting=False, push=True):
+def stamp_phase(path, n, event, note=None, force=None, finish_step=None, waiting=False, push=True, commit=None):
     """Stamp one phase boundary: the ledger, the board, then the desk, then the
     boundary block, then whatever the desk said. `phase` and `hold` both close
     through here, so telemetry and the block behave the same. `finish_step`
     closes the step being done (by default only on `done`). `push=False` when
-    the caller pushed already (ALYDAS-206: hold pushes once, before its check)."""
+    the caller pushed already (ALYDAS-206: hold pushes once, before its check).
+    ALYDAS-1029, S1: `commit`, a message, commits the run's board files before
+    the push, so the branch on origin says what the board says (an answered hold).
+    Wave 3: in a desk-started run every pushed event commits them, named for the event."""
     run = load(path)
     p = phase_of(run, n)
     words = note or (p["summary"] if event != "start" else "")
@@ -1299,6 +1459,7 @@ def stamp_phase(path, n, event, note=None, force=None, finish_step=None, waiting
         for step in p.get("steps") or []:
             if step.get("state") == "doing":
                 step["state"] = "done"
+                tick_time(step)
     save(path, run)
     refresh(path)
     # After the stamp and after the render, so what the desk is told is what the
@@ -1307,7 +1468,13 @@ def stamp_phase(path, n, event, note=None, force=None, finish_step=None, waiting
     ending = n == 9 and event == "done"
     # S6. Before the beat, so the commit it names is on GitHub when the desk
     # asks for a file at it; only when there is a desk to tell.
-    if push and desk_configured():
+    # ALYDAS-1029, wave 3 (criterion 10): a desk-started run commits its
+    # board files at every phase event, so origin shows each boundary.
+    if commit:
+        commit_and_push_board(path, commit)
+    elif push and beat_start() is not None:
+        commit_and_push_board(path, f"chore({fresh['slug']}): phase {n} {event}")
+    elif push and desk_configured():
         push_branch()
     directive = heartbeat(fresh, n, event=event, ended=ending, path=path)
     print(status_block(fresh, n))
@@ -1419,6 +1586,24 @@ def note_doc(value):
         doc["in_short"] = in_short
     return pth, doc
 
+def note_render(a):
+    """ALYDAS-1029, S1. `--render` as the ledger keeps it, or None when not
+    given; refused, before anything is written, when it does not hold together."""
+    differs = plain(a.render_differs, None) if a.render_differs is not None else None
+    if a.render is None:
+        if differs is not None:
+            die("--render-differs goes with --render elsewhere")
+        return None
+    if a.render == "desk":
+        if differs is not None:
+            die("--render desk means nothing differs: leave out --render-differs")
+        return {"where": "desk"}
+    if not differs:
+        die('--render elsewhere says what differs: --render-differs "<what differs from the running desk>"')
+    if len(differs) > RENDER_DIFFERS_MAX:
+        die(f"--render-differs is {len(differs)} characters; keep it to {RENDER_DIFFERS_MAX}")
+    return {"where": "elsewhere", "differs": differs}
+
 def cmd_note(a):
     path = find_run(a.slug, a.root)
     run = load(path)
@@ -1426,6 +1611,7 @@ def cmd_note(a):
     note_utf8(a)
     docs = [note_doc(x) for x in a.doc or []]
     note_bounds(a)
+    render = note_render(a)
     # Gate 8, ST1. A recorded path dropped, exactly as recorded, before any
     # file is produced, so one note mends a path hold refused. A path the
     # phase never recorded is refused before anything is written.
@@ -1456,6 +1642,10 @@ def cmd_note(a):
             die(f"phase {a.n} has started, and {', '.join(open_steps)} {'is' if len(open_steps) == 1 else 'are'} still "
                 f"to do or being done, so its steps are not cleared and nothing was written: drop each with its reason "
                 f'(step {a.slug} {a.n} <i> dropped --sub "<why>"), or add your own with step {a.slug} {a.n} "<text>" --add')
+    if render is not None:
+        p["render"] = render
+        log_event(path, a.n, "render", "rendered in the running desk" if render["where"] == "desk"
+                  else RENDER_ELSEWHERE + render["differs"])
     if a.summary is not None:
         p["summary"] = a.summary
         log_event(path, a.n, "result", a.summary)
@@ -1630,6 +1820,7 @@ def cmd_step(a):
             for i, other in enumerate(steps):
                 if i != index and other.get("state") == "doing":
                     other["state"] = "done"
+                    tick_time(other)
         # ALYDAS-225, Gate 8. The line under a dropped step is why it was
         # dropped. Moved to another state, that line would be read as what the
         # step is doing or what came of it, so it goes with the drop unless the
@@ -1639,6 +1830,9 @@ def cmd_step(a):
         step["state"] = a.state
     if a.sub is not None:
         step["sub"] = a.sub.strip()
+    # After the line: a dropped step counts as dropped only once it says why.
+    if a.state is not None:
+        tick_time(step)
     # ALYDAS-225, K2. A dropped step says why: the reason is given with the
     # drop, and is not blanked afterwards, because the desk refuses a whole
     # beat that carries a dropped step with no line under it. Gate 8: tested
@@ -2044,9 +2238,25 @@ def cmd_log(a):
     n = a.phase if a.phase is not None else current_phase(run)
     log_event(path, n, a.kind, a.message)
     refresh(path)
+    # ALYDAS-1029, S1 (I7). `--commit`: the line reaches the branch on origin,
+    # in a commit of the run's board files alone, pushed when `push_branch`
+    # would push. A machine pausing or resuming says so this way. Exit 2 when
+    # the commit fails, the line kept on the ledger.
+    if a.commit:
+        why = commit_board(path, f"chore({run['slug']}): {plain(a.message, None)[:72]}")
+        if why:
+            die(f"the log line was written, and the board files were not committed: {why}", 2)
+        # Gate 6. A push that failed twice is one stderr line and exit
+        # NOT_PUSHED_EXIT, the line kept on the ledger and in the commit.
+        failed = push_landed()
+    else:
+        failed = None
     # ALYDAS-173 Gate 8. The desk shows the run log live, so a line beats.
     beat = beat_the_write(path)
     print(f"logged to phase {n}")
+    if failed:
+        print(not_pushed_line(failed), file=sys.stderr)
+        sys.exit(NOT_PUSHED_EXIT)
     over_budget(obey_the_write(path, beat))
 
 def cmd_reply(a):
@@ -2169,13 +2379,24 @@ W_CACHE_WRITE, W_CACHE_READ, W_OUTPUT = 1.25, 0.10, 5.0
 # shared/prompt-caching.md (writes are 1.25x input for 5 minutes, 2x for one
 # hour). Copied here 2026-09-26. Prices change: when a model is added or a
 # price moves, update this table from the same source and note the new date.
+# ALYDAS-1029, S1: Fable 5.2, Opus 5, Sonnet 5.5 and Haiku 5.5 added from the
+# Claude platform docs' pricing page (about-claude/pricing), read 2026-12-21.
 PRICES = {
     "claude-opus-5-5": (4.00, 5.00, 8.00, 0.20, 20.00),
     "claude-sonnet-5": (2.00, 2.50, 4.00, 0.20, 10.00),
     "claude-fable-5-1": (10.00, 12.50, 20.00, 0.25, 50.00),
     "claude-haiku-4-5": (1.00, 1.25, 2.00, 0.10, 5.00),
     "claude-haiku-4-5-20251001": (1.00, 1.25, 2.00, 0.10, 5.00),
+    "claude-fable-5-2": (8.00, 10.00, 16.00, 0.20, 40.00),
+    "claude-opus-5": (5.00, 6.25, 10.00, 0.50, 25.00),
+    "claude-sonnet-5-5": (2.00, 2.50, 4.00, 0.10, 10.00),
+    "claude-haiku-5-5": (0.10, 0.125, 0.20, 0.01, 0.50),
 }
+# ALYDAS-1029, S1 (Ask 6f1d0631, tiered). A model whose price rises with a long
+# prompt: (over, prices). A message whose prompt (input, cache read and cache
+# write together) is over `over` tokens is priced with these instead. Same
+# source and date as above. A price set on the desk replaces both tiers.
+LONG_PRICES = {"claude-haiku-5-5": (100000, (0.50, 0.625, 1.00, 0.05, 2.50))}
 
 def base_model(model, desk=None):
     """The id a price is listed under: `claude-opus-5-5[1m]` is `claude-opus-5-5`,
@@ -2202,14 +2423,27 @@ def split_writes(u):
     rest = max(0, (u.get("cache_creation_input_tokens", 0) or 0) - w5m - w1h)
     return w5m + rest, w1h
 
+def long_tier(base, u):
+    """ALYDAS-1029, S1. The long-prompt prices for a message on `base`, or None
+    when the model has one tier or the prompt is not over its threshold."""
+    entry = LONG_PRICES.get(base)
+    if entry is None:
+        return None
+    over, prices = entry
+    prompt = (u.get("input_tokens", 0) or 0) + (u.get("cache_read_input_tokens", 0) or 0) \
+        + (u.get("cache_creation_input_tokens", 0) or 0)
+    return prices if prompt > over else None
+
 def price_message(model, u, desk=None):
     """Dollars for one message from the table, or None when the model is not in it.
 
     ALYDAS-861, S13: the desk's price for the model first (`desk`, as
-    `desk_prices` reads it), then `PRICES`."""
+    `desk_prices` reads it), then `PRICES`. ALYDAS-1029, S1: a desk price is
+    one tuple for every prompt length; `PRICES` gives way to `LONG_PRICES` for
+    a long prompt."""
     desk = desk or {}
     base = base_model(model, desk)
-    p = desk.get(base) or PRICES.get(base)
+    p = desk.get(base) or long_tier(base, u) or PRICES.get(base)
     if p is None:
         return None
     w5m, w1h = split_writes(u)
@@ -2220,9 +2454,13 @@ def message_cost(model, u, rates, desk=None):
     """One message, priced through exactly one source: the session's calibrated
     rate for its base model when there is one, else the desk's price, else
     `PRICES`, else None. The calibrated rate is Claude Code's own bill for the
-    session, so it stays ahead of the desk (ALYDAS-861, S13)."""
+    session, so it stays ahead of the desk (ALYDAS-861, S13).
+
+    ALYDAS-1029, S1 (L2). A model with a long tier is never priced at the
+    calibrated rate: the rate is one average over both tiers, so it cannot
+    tell a long message from a short one."""
     base = base_model(model, desk)
-    if base in rates:
+    if base in rates and base not in LONG_PRICES:
         return rates[base] * weighted(u)
     return price_message(model, u, desk)
 
@@ -2541,6 +2779,60 @@ def calibrate_rates(cost_state, desk=None):
             weight[base] = weight.get(base, 0) + w
     return {base: cost[base] / weight[base] for base in cost}
 
+# ---------- ALYDAS-1029, S1: the model a session used ----------
+
+# The runner sets this for the Claude it launches: the model the person chose.
+RUN_MODEL_VARIABLE = "ALYDASH_RUN_MODEL"
+# I2: `telemetry.models` names at most this many models.
+MODELS_MOST = 8
+MODEL_ROLES = ("main", "subagent", "advisor")
+MODEL_ID = re.compile(r"claude-([a-z]+)-(\d+)(?:-(\d+))?")
+
+def model_name(model):
+    """I4. `claude-opus-5-5` is "Opus 5.5", `claude-sonnet-5` is "Sonnet 5";
+    `[1m]` and a date are dropped first. Any other id is shown as it is."""
+    base = base_model(model)
+    m = MODEL_ID.fullmatch(base)
+    if not m:
+        return model or ""
+    family, major, minor = m.groups()
+    return family.capitalize() + " " + major + ("." + minor if minor else "")
+
+def wrong_model_sentence(chosen, used):
+    """I4. Said only when both are known and their base ids differ."""
+    if not chosen or not used or base_model(chosen) == base_model(used):
+        return None
+    return f"It ran on {model_name(used)}, not {model_name(chosen)} as chosen."
+
+def advisor_models(u):
+    """The advisor's models in one message's usage: Claude Code writes an
+    advisor call only as an `iterations` entry of type `advisor_message`."""
+    its = u.get("iterations") if isinstance(u, dict) else None
+    return [it.get("model") for it in its or [] if isinstance(it, dict)
+            and it.get("type") == "advisor_message" and isinstance(it.get("model"), str) and it.get("model")]
+
+def pick_main_model(outputs):
+    """The base id with the most output tokens, from {base: output}, or None.
+    A tie goes to the model seen first."""
+    best = None
+    for base, out in outputs.items():
+        if best is None or out > outputs[best]:
+            best = base
+    return best
+
+def phase_models(main_out, subagents, advisors):
+    """I2's `models`: each base model once, main models by output (most first),
+    then subagent models, then advisor models, each in the order first seen. A
+    model used in two roles is listed under the first of those (declared)."""
+    out, seen = [], set()
+    ranked = sorted(main_out, key=lambda b: -main_out[b])
+    for role, bases in (("main", ranked), ("subagent", subagents), ("advisor", advisors)):
+        for base in bases:
+            if base and base not in seen:
+                seen.add(base)
+                out.append({"model": base, "role": role})
+    return out[:MODELS_MOST]
+
 def add_usage(acc, u):
     acc["input"] = acc.get("input", 0) + u.get("input_tokens", 0)
     acc["cache_write"] = acc.get("cache_write", 0) + u.get("cache_creation_input_tokens", 0)
@@ -2590,12 +2882,17 @@ def compute_usage(run, events, desk=None):
         pt = {"wall_s": int((end - start).total_seconds()), "active_s": 0, "tokens": {}, "cost_usd": 0.0, "agents": 0,
               "cost_known": False, "agent_list": []}
         priced = unpriced = 0
+        main_out, sub_models, advisor_seen = {}, [], []
         for s in sessions:
             msgs, agents, cost, turns = data[s]
             pt["active_s"] += working_seconds(turns, start, end)
             rates = rates_by_session[s]
             for ts, model, u in msgs:
                 if start <= ts <= end:
+                    if model:
+                        base = base_model(model, desk)
+                        main_out[base] = main_out.get(base, 0) + (u.get("output_tokens", 0) or 0)
+                    advisor_seen += [base_model(m, desk) for m in advisor_models(u)]
                     add_usage(pt["tokens"], u)
                     c = message_cost(model, u, rates, desk)
                     if c is None:
@@ -2610,6 +2907,10 @@ def compute_usage(run, events, desk=None):
                         "cache_creation_input_tokens": ag["usage"].get("cache_creation_input_tokens", 0),
                         "cache_read_input_tokens": ag["usage"].get("cache_read_input_tokens", 0),
                         "output_tokens": ag["usage"].get("output_tokens", 0)})
+                    for am, au in ag.get("messages", []):
+                        if am:
+                            sub_models.append(base_model(am, desk))
+                        advisor_seen += [base_model(m, desk) for m in advisor_models(au)]
                     costs = [message_cost(am, au, rates, desk) for am, au in ag.get("messages", [])]
                     ag_cost = sum(c for c in costs if c is not None)
                     pt["cost_usd"] += ag_cost
@@ -2624,6 +2925,9 @@ def compute_usage(run, events, desk=None):
                     pt["agent_list"].append(row); agent_rows.append(row)
         pt["cost_known"] = priced > 0 and unpriced == 0
         pt["cost_usd"] = round(pt["cost_usd"], 2) if pt["cost_known"] else None
+        # ALYDAS-1029, S1 (I2). The main session's model, and every model with its role.
+        pt["model"] = pick_main_model(main_out)
+        pt["models"] = phase_models(main_out, sub_models, advisor_seen)
         run_priced += priced; run_unpriced += unpriced
         p["telemetry"] = pt
         for k, v in pt["tokens"].items():
@@ -2657,7 +2961,7 @@ def compute_usage(run, events, desk=None):
     total["cost_usd"] = round(total["cost_usd"], 2) if total["cost_known"] else None
     if total["cost_known"]:
         total["cost_note"] = ("priced per message: a session's own cost-state rate where it has one, "
-                              "else the desk's prices, else list prices of 2026-06-24")
+                              "else the desk's prices, else list prices of 2026-12-21")
     elif unpriced_models:
         total["cost_note"] = "no price for " + ", ".join(sorted(m or "an unnamed model" for m in unpriced_models))
     else:
@@ -2665,6 +2969,13 @@ def compute_usage(run, events, desk=None):
     total["agent_rows"] = agent_rows
     total["computed_at"] = now_iso()
     run["telemetry"] = total
+    # ALYDAS-1029, S1 (I2). The run's model is the latest phase's that names
+    # one. The chosen model is the runner's when it says one; when it does not
+    # (a command the runner itself runs), the ledger keeps what it had.
+    named = [p["telemetry"]["model"] for p in run["phases"] if (p.get("telemetry") or {}).get("model")]
+    run["model"] = named[-1] if named else run.get("model")
+    chosen = (os.environ.get(RUN_MODEL_VARIABLE) or "").strip()
+    run["chosen_model"] = chosen or run.get("chosen_model")
 
 # ---------- artifact checks ----------
 
@@ -2683,9 +2994,12 @@ class Problem(str):
     """Gate 8, ST-1. What a phase still needs before it closes: the string is
     the full line for stderr, the command to type included; `plain` is the
     same thing in words for the run log a person reads on the desk."""
-    def __new__(cls, full, plain=None):
+    def __new__(cls, full, plain=None, key=None):
         problem = super().__new__(cls, full)
         problem.plain = plain or full
+        # ALYDAS-1029, wave 3. Which check this is, for the one a desk-started
+        # run may rule on itself (UNCONFIRMED); None for every other.
+        problem.key = key
         return problem
 
 # ---------- ALYDAS-223, S1: the UI gate ----------
@@ -4011,6 +4325,35 @@ def ledger_review(review):
         return None
     return review
 
+def board_only_since(run, commit):
+    """ALYDAS-1029, S1 (D4). Whether every commit since `commit` changed only
+    this run's own board files, which `hold` now commits: then the record is
+    still a review of the delivery. False when `commit` is not an ancestor of
+    HEAD (history rewritten under it), when nothing changed at all (an empty
+    or reworded commit, which was stale before and stays so), and whenever
+    git cannot say. Declared: narrower than "no other path changed", so the
+    cases that pin an empty commit as stale keep holding. Wave 3: except when
+    every commit since is one of this run's own ticks (`is_tick`), which are
+    empty when the board had not changed."""
+    try:
+        if not is_ancestor(commit, "HEAD"):
+            return False
+        out = git_here("diff", "--name-only", "--no-renames", "-z", commit, "HEAD")
+        if out.returncode != 0:
+            return False
+        top = os.path.realpath(repo_root())
+        changed = [name for name in out.stdout.split("\0") if name]
+        if not changed:
+            listed = git_here("log", "--format=%B%x00", f"{commit}..HEAD")
+            bodies = [body for body in listed.stdout.split("\0") if body.strip()] if listed.returncode == 0 else []
+            return bool(bodies) and all(is_tick(body, run["slug"]) for body in bodies)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    root = run.get("root") or "docs/superpowers"
+    ours = {os.path.relpath(os.path.realpath(os.path.abspath(f)), top) for f in
+            (os.path.join(root, "boards", f"{run['date']}-{run['slug']}{ext}") for ext in (".json", ".html", ".events.jsonl"))}
+    return bool(changed) and all(name in ours for name in changed)
+
 def review_close_problems(run):
     """Phase 8's check on the record: there, well formed, and made at HEAD."""
     slug = run["slug"]
@@ -4032,7 +4375,7 @@ def review_close_problems(run):
     # repository there is no HEAD to move (and `review record` refuses there),
     # so nothing is compared.
     now = head_commit()
-    if now is not None and now != review["head"]:
+    if now is not None and now != review["head"] and not board_only_since(run, review["head"]):
         return [Problem(f"the review was recorded at {review['head'][:12]}, and HEAD is {now[:12]}: "
                         f"run review record {slug} again",
                         "the recorded review is of an older commit than the branch's")]
@@ -4188,6 +4531,56 @@ def browser_suite_problem(text):
             "'Browser suite (pnpm e2e, final tree at <sha>): 160 passed, 0 failed, 0 did not run', "
             "or say 'no browser suite'")
 
+# ---------- ALYDAS-1029, wave 3 (criterion 9): a desk-started run rules on Gate 4 ----------
+#
+# Gate 4 refuses to close over a NOT CONFIRMED verdict until somebody rules on
+# it. A run not started from the desk has a person at the keyboard, who rules,
+# and the run closes with `--force "<their decision>"`, as before. A run
+# started from the desk (ALYDASH_RUN_START) has nobody there, so it takes one
+# of two ways through, never a force that claims a person ruled: it rules
+# itself, `phase <slug> 4 done --ruled "<ruling>"`, which logs the ruling as
+# one decision in Gate 4 and closes it with no amber; or it holds Gate 4 for a
+# person, `hold <slug> 4`, which asks naming the verdict, and whose Approve is
+# the logged decision. Only the `--ruled` call or the hold's answer goes past
+# the check: a decision logged by hand, an escalation or a ruling from an
+# earlier pass does not, so the check itself is unchanged.
+UNCONFIRMED = "not-confirmed"
+UNCONFIRMED_SHOWN_MAX = 120
+
+def unconfirmed_problem(slug):
+    """Gate 4's NOT CONFIRMED problem, in the words for the run it is in."""
+    if beat_start() is None:
+        return Problem("a NOT CONFIRMED verdict is present: escalate, then close with --force \"<the user's decision>\"",
+                       "a verdict is NOT CONFIRMED, and waits on your decision", UNCONFIRMED)
+    return Problem(f"a NOT CONFIRMED verdict is present: rule on it with --ruled, or hold for a person "
+                   f"(phase {slug} 4 done --ruled \"<the run's ruling>\", or hold {slug} 4)",
+                   "a verdict is NOT CONFIRMED: rule on it with --ruled, or hold for a person", UNCONFIRMED)
+
+# Gate 8, K-2. The four verdict words, longest first, so NOT CONFIRMED and
+# PARTIALLY CONFIRMED each count once and not also as CONFIRMED.
+VERDICT_WORDS = re.compile(r"\b(?:NOT CONFIRMED|PARTIALLY CONFIRMED|CONFIRMED|UNVERIFIABLE)\b")
+
+def unconfirmed_verdict(run):
+    """The plan's first line where NOT CONFIRMED is the verdict, as plain
+    words with the verdict itself, table bars and emphasis taken out; "" when
+    none. Gate 8, K-2: under `## Brief verification` when the plan has it, and
+    a line carrying more than one verdict word (a legend listing them) is
+    passed over, so the question never names the legend."""
+    hits = _find(run["root"], f"plans/*{run['slug']}*.md")
+    if not hits:
+        return ""
+    with open(hits[-1], encoding="utf-8", errors="replace") as f:
+        lines = f.read().splitlines()
+    heading = next((i for i, line in enumerate(lines) if re.match(r"##\s+Brief verification\b", line)), None)
+    if heading is not None:
+        end = next((i for i in range(heading + 1, len(lines)) if re.match(r"##?\s", lines[i])), len(lines))
+        lines = lines[heading + 1:end]
+    for line in lines:
+        if re.search(r"\bNOT CONFIRMED\b", line) and len(VERDICT_WORDS.findall(line)) == 1:
+            words = re.sub(r"\bNOT CONFIRMED\b|[|*`]", " ", line)
+            return " ".join(plain(words, None).split())
+    return ""
+
 def run_checks(run, n):
     root, slug = run["root"], run["slug"]
     p = phase_of(run, n)
@@ -4242,8 +4635,7 @@ def run_checks(run, n):
                 probs.append(Problem("no verdicts (CONFIRMED / PARTIALLY CONFIRMED / NOT CONFIRMED) in the plan",
                                      "the plan gives no verdicts"))
             if re.search(r"\bNOT CONFIRMED\b", text) and not forced_by_hand(p):
-                probs.append(Problem("a NOT CONFIRMED verdict is present: escalate, then close with --force \"<the user's decision>\"",
-                                     "a verdict is NOT CONFIRMED, and waits on your decision"))
+                probs.append(unconfirmed_problem(slug))
     elif n == 5:
         hits = need(f"measurements/*{slug}*report*.md", "task reports", "there are no task reports")
         bad = [os.path.basename(h) for h in hits if not _has_red_output(open(h).read())]
@@ -4347,6 +4739,15 @@ def render(run):
     # board draws the skill's own, as the beat sends it. The ledger is not changed.
     shown = dict(run, phases=[p if said(p.get("purpose")) or p.get("n") not in PHASE_PURPOSE
                               else dict(p, purpose=PHASE_PURPOSE[p["n"]]) for p in run.get("phases") or []])
+    # ALYDAS-1029, S1. The words the board draws, worked out here by the same
+    # rules the beat and the desk use, so the page's script holds none of them:
+    # each phase whose steps were ticked together (I3), and the model the
+    # session used, with the wrong-model sentence when it was not the one chosen (I4).
+    shown["phases"] = [dict(p, ticked_together=True) if ticked_together(p.get("steps")) else p
+                       for p in shown["phases"]]
+    if run.get("model"):
+        shown["model_words"] = {"name": model_name(run["model"]),
+                                "wrong": wrong_model_sentence(run.get("chosen_model"), run["model"])}
     payload = json.dumps(shown, ensure_ascii=False).replace("</", "<\\/")
     if "/*__RUN__*/" not in tpl:
         die("template has no /*__RUN__*/ marker")
@@ -4395,7 +4796,10 @@ AGENT_NAME = "feature-pipeline"
 # name is cut here rather than earning a 400 nobody is looking at.
 HEARTBEAT_BOUNDS = {"run": 200, "agent": 80, "statusLine": 200, "phase": 80,
                     "branch": 200, "boardUrl": 2000, "title": 200, "goal": 1000,
-                    "inSession": 128}
+                    "inSession": 128,
+                    # ALYDAS-1029, S1 (I2). The model the session used and the
+                    # one chosen, and how many `{model, role}` entries `models` has.
+                    "model": 64, "chosenModel": 64, "models": 8}
 
 # ALYDAS-264. The Claude Code session a beat is sent from, which Claude Code
 # puts in this variable for every command a session runs. The alydash plugin's
@@ -4561,6 +4965,20 @@ def beat_budget(run):
     except ValueError:
         return None
 
+def run_models(run):
+    """ALYDAS-1029, S1 (I2). Every model the run's phases used, each once with
+    the role it was first listed under, in phase order, at most `models`."""
+    out, seen = [], set()
+    for p in run.get("phases") or []:
+        for entry in (p.get("telemetry") or {}).get("models") or []:
+            if not isinstance(entry, dict) or entry.get("role") not in MODEL_ROLES:
+                continue
+            model = plain(entry.get("model"), "model") if isinstance(entry.get("model"), str) else ""
+            if model and model not in seen:
+                seen.add(model)
+                out.append({"model": model, "role": entry["role"]})
+    return out[:HEARTBEAT_BOUNDS["models"]]
+
 def beat_body(run, n, event=None, ended=False):
     p = None
     for candidate in run.get("phases") or []:
@@ -4623,6 +5041,15 @@ def beat_body(run, n, event=None, ended=False):
     commit = commit_on_github()
     if commit:
         body["commit"] = commit
+    # ALYDAS-1029, S1 (I2). The model the session used, every model with its
+    # role, and the model the person chose; each absent when not known.
+    for key, value in (("model", run.get("model")), ("chosenModel", run.get("chosen_model"))):
+        text = plain(value, key) if isinstance(value, str) else ""
+        if text:
+            body[key] = text
+    models = run_models(run)
+    if models:
+        body["models"] = models
     # ALYDAS-861, S13. Ask for the desk's model prices, which `heartbeat`
     # keeps for the next count. A desk from before S9 keeps the unknown key
     # and answers without them.
@@ -4651,6 +5078,8 @@ LEDGER_BOUNDS = {
     "terms": 80, "termCode": 40, "termPlain": 200,
     # ALYDAS-173, S4. A phase's steps: how many, a step's text and the line under it.
     "steps": 30, "stepText": 200, "stepSub": 300,
+    # ALYDAS-1029, S1. When a step was ticked, an ISO-8601 UTC time.
+    "stepAt": 40,
     "decided": 30, "measured": 30, "wrong": 30, "overruled": 30, "entry": 1_000,
     "produced": 30, "path": 500, "note": 500,
     # ALYDAS-173, S5. A produced file named as a document: its title, the line
@@ -4826,6 +5255,10 @@ def story_entry(packet, entry, cut=None):
     # dropped is on the list, here and on the desk, and goes as it is.
     if packet == "steps":
         out["state"] = step_state(entry)
+        # ALYDAS-1029, S1 (I2). When it was ticked, cut to the desk's bound.
+        at = plain(entry.get("at"), None) if isinstance(entry.get("at"), str) else ""
+        if at:
+            out["at"] = at[:LEDGER_BOUNDS["stepAt"]]
     second = fit(entry.get(may), may_bound)
     if said(second):
         out[may] = second
@@ -6099,6 +6532,10 @@ ASKS_PATH = "/api/asks"
 ASK_MODULE = "runs"
 NO_DESK_EXIT = 4
 READ_REFUSED_EXIT = 5
+# ALYDAS-1029, Gate 6 (criterion 4). Origin's branch does not have the hold
+# (or, for `log --commit`, the line): the push failed twice. Hold does not
+# wait; holding again pushes first. 6 is BUDGET_EXIT.
+NOT_PUSHED_EXIT = 7
 # The desk's bounds for an Ask (`packages/core/src/asks.ts`) and its choices.
 ASK_QUESTION_MAX = 200
 ASK_DETAIL_MAX = 2_000
@@ -6174,12 +6611,47 @@ def hold_intervals():
         value = 0
     return (value, value) if value > 0 else (HOLD_BEAT_S, HOLD_READ_S)
 
-def hold_question(run, p, given):
-    """The Ask's question: `--question`, else one naming the phase, one line, capped."""
+# ---------- ALYDAS-1029, S1: where a render was taken (criterion 6) ----------
+#
+# On a machine, a Phase 2 or Gate 7 render is a screenshot of a route in the
+# running desk, with its own font and shell. `note --render` records where it
+# was taken; `hold 2` and `hold 7` on a machine refuse a phase that recorded
+# nothing, and a render taken elsewhere is named in the question.
+RENDER_PHASES = (2, 7)
+RENDER_WHERE = ("desk", "elsewhere")
+RENDER_DIFFERS_MAX = 120
+RENDER_ELSEWHERE = "Rendered outside the desk: "
+
+def render_refusal(slug, n, p, machine, resuming, then="then hold again"):
+    """Why `hold n` refuses for want of a render record, or None. Only on a
+    machine, only Phase 2 and Gate 7, and never on a hold resuming the Ask it
+    recorded (a run held before renders were recorded must still resume).
+    Gate 8, K-3: `phase <slug> 7 done` asks it too, ending with `then`."""
+    if not machine or resuming or n not in RENDER_PHASES or isinstance(p.get("render"), dict):
+        return None
+    label = "Gate" if n == 7 else "Phase"
+    return (f"{label} {n} ran on a machine and recorded no render, so nobody can tell whether its screens were taken "
+            f"in the running desk: take them from a route in the desk, then note {slug} {n} --render desk, or say what "
+            f'differs with note {slug} {n} --render elsewhere --render-differs "<what differs>", {then}')
+
+def hold_question(run, p, given, verdict=None):
+    """The Ask's question: `--question`, else one naming the phase, one line,
+    capped. ALYDAS-1029, S1: a render taken outside the desk is named at the
+    end, and the question is cut before it so the whole appendix stays.
+    Wave 3: so is the NOT CONFIRMED verdict the hold asks about (`verdict`,
+    the plan's line for it, "" when it names none)."""
     question = plain(given, None)
     if not question:
         label = "Gate" if p.get("kind") == "gate" else "Phase"
         question = f"{label} {p['n']} · {p.get('name', '')} of {run.get('title') or run['slug']} is ready: go on?"
+    render = p.get("render") if isinstance(p.get("render"), dict) else {}
+    appendix = None
+    if render.get("where") == "elsewhere":
+        appendix = RENDER_ELSEWHERE + plain(render.get("differs"), None)[:RENDER_DIFFERS_MAX]
+    elif verdict is not None:
+        appendix = "NOT CONFIRMED" + (": " + cut(verdict, UNCONFIRMED_SHOWN_MAX) if verdict else " in the plan")
+    if appendix:
+        return cut(question, ASK_QUESTION_MAX - len(appendix) - 1) + " " + appendix
     return cut(question, ASK_QUESTION_MAX)
 
 def hold_detail(p, left_out):
@@ -6234,6 +6706,180 @@ def hold_wait(path, n, until, beat_every, next_beat):
             obey(path, load(path), n, directive, ended_already=False, waiting=True)
             sys.stdout.flush()
 
+# ALYDAS-1029, S1 (criterion 4). How long one board commit may take: a hook
+# can run, so it gets longer than git_here's default.
+COMMIT_TIMEOUT_S = 60
+
+def commit_board(path, message, empty=False):
+    """Commit the run's own board files (its ledger, page and event log), and
+    nothing else staged, with `message`. Answers None when committed or when
+    there is nothing new to commit, else why not, for one stderr line.
+    Nothing is committed on a branch `push_branch` would not push (`push_target`).
+    ALYDAS-1029, wave 3: `empty` commits even when nothing changed (`tick`),
+    still limited to the board files, so nothing else staged goes in."""
+    try:
+        if not push_target():
+            return None
+    except NotPushed as e:
+        return str(e)
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"{type(e).__name__}: {e}"
+    files = [os.path.abspath(f) for f in (path, html_path(path), events_path(path)) if os.path.exists(f)]
+    try:
+        added = git_here("add", "--", *files, timeout=COMMIT_TIMEOUT_S)
+        if added.returncode != 0:
+            return (added.stderr.strip().splitlines() or [f"git add exited {added.returncode}"])[-1]
+        if not empty and git_here("diff", "--cached", "--quiet", "--", *files, timeout=COMMIT_TIMEOUT_S).returncode == 0:
+            return None
+        out = git_here("commit", "-q", "-m", message, "--only", *(["--allow-empty"] if empty else []), "--", *files,
+                       timeout=COMMIT_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return f"git commit took longer than {COMMIT_TIMEOUT_S}s"
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"{type(e).__name__}: {e}"
+    if out.returncode == 0:
+        return None
+    said = [line.strip() for line in (out.stderr + out.stdout).splitlines() if line.strip()]
+    return "; ".join(said[-3:]) if said else f"git commit exited {out.returncode}"
+
+def commit_and_push_board(path, message):
+    """`commit_board`, then the push, saying on stderr when the commit did not land."""
+    why = commit_board(path, message)
+    if why:
+        print(f"pipeline: the board files were not committed: {printable(why)}", file=sys.stderr)
+    push_branch()
+    return why
+
+# ---------- ALYDAS-1029, wave 3 (criterion 10): the ledger ticks to origin ----------
+#
+# A long build phase writes nothing to git between its boundaries, so from git
+# alone a working run and a dead one look the same. `tick`, which the alydash
+# plugin's watcher runs in the session's checkout while a desk-started run is
+# live, pushes once origin's copy of the branch is TICK_MINUTES old (its newest
+# commit, as refs/remotes/origin/<branch> has it from our own pushes; no such
+# ref is due). It commits the live run's board files first when they changed;
+# when they did not, it makes an empty commit only if there is nothing
+# unpushed, so a push that failed is tried again at the next tick and empty
+# ticks never pile up (Gate 6 of wave 3, lead's ruling). The watcher asks
+# every minute, never two at once (lead's ruling on S7's correction 9), so the
+# worst gap is about 9 minutes plus the push. It writes no event and does not
+# redraw the board, so `read_run`'s last log lines stay the run's own. Each
+# commit carries a `Pipeline-Tick: <slug>` trailer, which is how
+# `board_only_since` and the desk's pre-push skip know an empty one from a
+# person's.
+#
+# It skips, one stderr line and exit 0, wherever a commit or a push could get
+# in someone's way: a run not started from the desk, a merge, rebase,
+# cherry-pick or revert stopped half way, git's index locked, no live run on
+# this branch, a run at Phase 9 (a pull request may be open, and every push
+# runs CI), and a branch the pipeline never pushes.
+TICK_MINUTES = 8
+TICK_MINUTES_VARIABLE = "PIPELINE_TICK_MINUTES"
+TICK_TRAILER = "Pipeline-Tick"
+TICK_BUSY = (("MERGE_HEAD", "merge"), ("rebase-merge", "rebase"), ("rebase-apply", "rebase"),
+             ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert"))
+
+def tick_minutes():
+    """TICK_MINUTES, or PIPELINE_TICK_MINUTES when it is a number of minutes, 0 or more (for tests)."""
+    try:
+        value = float((os.environ.get(TICK_MINUTES_VARIABLE) or "").strip())
+    except ValueError:
+        return TICK_MINUTES
+    return value if 0 <= value < float("inf") else TICK_MINUTES
+
+def tick_message(run, n):
+    """A tick's commit message: the phase it found the run in, and the trailer."""
+    name = phase_of(run, n).get("name", "")
+    return f"chore({run['slug']}): still at phase {n} ({name})\n\n{TICK_TRAILER}: {run['slug']}"
+
+def is_tick(body, slug):
+    """Whether a commit message is one of `slug`'s ticks: a trailer line naming it exactly."""
+    return any(line.strip() == f"{TICK_TRAILER}: {slug}" for line in body.splitlines())
+
+def git_path(name):
+    """`git rev-parse --git-path name`, made absolute: where a worktree keeps it too."""
+    out = git_here("rev-parse", "--git-path", name)
+    return os.path.join(repo_root(), out.stdout.strip()) if out.returncode == 0 and out.stdout.strip() else None
+
+def run_ended(run):
+    phase = next((p for p in run.get("phases") or [] if isinstance(p, dict) and p.get("n") == 9), {})
+    return phase.get("status") in HOLD_PASSED
+
+def live_run(root, branch):
+    """The ledger under root/boards that records `branch` and has not ended,
+    the newest by its file name (dated) when there are several; None when
+    there is none. A ledger that cannot be read is passed over."""
+    found = None
+    for path in sorted(glob.glob(os.path.join(root, "boards", "*.json"))):
+        try:
+            run = load(path)
+        except (OSError, ValueError):
+            continue
+        if isinstance(run, dict) and run.get("slug") and run.get("branch") == branch and not run_ended(run):
+            found = path
+    return found
+
+def origin_seen(branch):
+    """The commit time (seconds) of refs/remotes/origin/<branch>, which our own
+    pushes move; None when there is no such ref."""
+    out = git_here("log", "-1", "--format=%ct", f"refs/remotes/origin/{branch}", "--")
+    return int(out.stdout.strip()) if out.returncode == 0 and out.stdout.strip().isdigit() else None
+
+def unpushed(branch):
+    """Whether HEAD has a commit refs/remotes/origin/<branch> lacks (True when there is no such ref)."""
+    out = git_here("rev-list", "--count", f"refs/remotes/origin/{branch}..HEAD", "--")
+    return out.returncode != 0 or out.stdout.strip() != "0"
+
+ORIGIN_WAITS = "origin stays at its last commit until the branch's pre-push passes"
+
+def tick_skip(why):
+    print(f"pipeline: tick skipped: {printable(why)}", file=sys.stderr)
+    sys.exit(0)
+
+def cmd_tick(a):
+    if beat_start() is None:
+        tick_skip(f"this session was not started from the desk ({RUN_START_VARIABLE} is not set)")
+    if git_here("rev-parse", "--git-dir").returncode != 0:
+        tick_skip("this folder is not in a git repository")
+    for name, word in TICK_BUSY:
+        found = git_path(name)
+        if found and os.path.exists(found):
+            tick_skip(f"a {word} is in progress here, and a commit now would land inside it")
+    lock = git_path("index.lock")
+    if lock and os.path.exists(lock):
+        tick_skip(f"git's index.lock is held ({lock}), so another git command is running")
+    root = a.root if os.path.isabs(a.root) else os.path.join(repo_root(), a.root)
+    branch = git_here("branch", "--show-current").stdout.strip()
+    path = live_run(root, branch) if branch else None
+    if path is None:
+        tick_skip(f"no live run on {branch or 'a detached HEAD'}: no ledger under {root}/boards records this branch "
+                  f"and has not ended")
+    run = load(path)
+    n = current_phase(run)
+    if n >= 9:
+        tick_skip(f"{run['slug']} is at Phase 9, where a pull request may be open and every push runs CI")
+    try:
+        if not push_target():
+            tick_skip(f"{branch} is a branch the pipeline never pushes (main, master, origin's default, or no origin)")
+    except NotPushed as e:
+        tick_skip(str(e))
+    seen = origin_seen(branch)
+    if seen is not None and time.time() - seen < tick_minutes() * 60:
+        return
+    message = tick_message(run, n)
+    before = head_commit()
+    why = commit_board(path, message)
+    if why is None and head_commit() == before and not unpushed(branch):
+        why = commit_board(path, message, empty=True)
+    if why:
+        print(f"pipeline: tick: the board files were not committed: {printable(why)}", file=sys.stderr)
+        sys.exit(2)
+    failed = try_push()
+    if failed:
+        print(f"{not_pushed_line(failed)}; {ORIGIN_WAITS}, and the next tick tries again", file=sys.stderr)
+        sys.exit(NOT_PUSHED_EXIT)
+    print(f"pipeline: ticked {run['slug']} at phase {n}, {(head_commit() or '')[:12]} pushed")
+
 def refuse_unopenable(path, slug, n, status, paths):
     """ALYDAS-206. Exit 2, raising nothing, when the desk could not open a file
     phase n recorded: each file and its reason on the run log as a `check`
@@ -6276,6 +6922,71 @@ def went_past_unopenable(path, n, paths, force):
     for p, why in bad:
         print(f"  {printable(p)}: {printable(why)}", file=sys.stderr)
 
+def save_hold(path, n, attempt, ask_id, body):
+    """ALYDAS-1029, S1 (I2, criterion 4). The hold as the person sees it on the
+    ledger: its attempt, fingerprint, Ask (None when none could be raised), the
+    question asked and when. Answers whether the record changed; `at` moves
+    only when something else did, and the board is redrawn when it changed."""
+    run = load(path)
+    p = phase_of(run, n)
+    before = dict(p.get("hold") or {})
+    # A hold resumed on the Ask it raised asks nothing again (the runner
+    # resumes with no --question), so the question kept is the one the person saw.
+    asked = before.get("question") if ask_id and before.get("ask") == ask_id else None
+    question = asked if isinstance(asked, str) and asked else body["question"]
+    record = dict(before, attempt=attempt, fingerprint=body["fingerprint"], ask=ask_id, question=question)
+    if record == before:
+        return False
+    record["at"] = now_iso()
+    p["hold"] = record
+    save(path, run)
+    refresh(path)
+    return True
+
+def committed_hold(path, n, rev="HEAD"):
+    """ALYDAS-1029, Gate 6. Phase n's hold as `rev`'s commit of the ledger has
+    it, or None when `rev` has no such ledger or it cannot be read."""
+    try:
+        rel = os.path.relpath(os.path.realpath(path), os.path.realpath(repo_root()))
+        out = git_here("show", f"{rev}:{rel}", errors="replace")
+        if out.returncode != 0:
+            return None
+        run = json.loads(out.stdout)
+        return next((p.get("hold") for p in run.get("phases") or [] if isinstance(p, dict) and p.get("n") == n), None)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError):
+        return None
+
+def origin_shows_hold(path, n):
+    """ALYDAS-1029, Gate 6. Whether origin's branch, as this clone last saw it,
+    has phase n's hold as the local ledger has it; True on a branch the
+    pipeline never pushes, where there is nothing to show."""
+    try:
+        branch = push_target()
+    except NotPushed:
+        return False
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if not branch:
+        return True
+    held = phase_of(load(path), n).get("hold")
+    return held is not None and committed_hold(path, n, f"refs/remotes/origin/{branch}") == held
+
+def say_hold_not_pushed(path, slug, n, failed, force):
+    """ALYDAS-1029, Gate 6 (criterion 4). Origin's branch lacks what hold was
+    about to wait on: said on the run log (a `wrong` line) and on stderr.
+    The caller exits NOT_PUSHED_EXIT unless `force`, the person's ruling to
+    hold anyway, which waits as before."""
+    branch, reason = failed
+    log_event(path, n, "wrong", f"the hold at phase {n} was not pushed to {plain(branch, None) or 'the branch'}, "
+                                f"so origin does not show it held: {plain(reason, None) or 'no reason given'}"[:LOG_NOTE_MAX])
+    refresh(path)
+    print(not_pushed_line(failed), file=sys.stderr)
+    if force:
+        print(f"pipeline: phase {n} waits anyway (--force), though origin does not show it held", file=sys.stderr)
+    else:
+        print(f"phase {n} is blocked here but not on origin, so hold did not wait: make the push work, then run "
+              f"hold {slug} {n} again, which pushes before it waits", file=sys.stderr)
+
 def cmd_hold(a):
     path = find_run(a.slug, a.root)
     run = load(path)
@@ -6290,7 +7001,9 @@ def cmd_hold(a):
         print(f"phase {a.n} is not running (it is {p.get('status')}), so it cannot be held: "
               f"hold the phase the run is in", file=sys.stderr)
         sys.exit(2)
-    refuse_unclosable(path, run, a.n, held=True)
+    # ALYDAS-1029, wave 3. In a desk-started run a NOT CONFIRMED verdict
+    # alone is asked about, not refused, and the question names it.
+    verdict = unconfirmed_verdict(run) if refuse_unclosable(path, run, a.n, held=True) else None
     target = desk_target()
     if target is None:
         if desk_without_runs():
@@ -6312,6 +7025,10 @@ def cmd_hold(a):
     # artifact checks above have run already. A hold resuming on the Ask it
     # recorded checks nothing, so the force has nothing to go past and is not
     # recorded.
+    # ALYDAS-1029, S1 (criterion 6). Refused before anything is written or asked.
+    refused = render_refusal(a.slug, a.n, p, machine=beat_start() is not None, resuming=bool(recorded))
+    if refused:
+        die(refused, 2)
     force = a.force or None
     if force and recorded:
         print(f"pipeline: phase {a.n} already asked on the desk, so it is not checked again and "
@@ -6337,7 +7054,7 @@ def cmd_hold(a):
         "appId": plain(run.get("repo"), None) or AGENT_NAME,
         "moduleId": ASK_MODULE,
         "kind": "decide",
-        "question": hold_question(run, p, a.question),
+        "question": hold_question(run, p, a.question, verdict),
         "detail": hold_detail(p, left_out),
         "fingerprint": f"hold:{a.n}:{attempt}",
         "run": plain(run.get("slug"), "run"),
@@ -6382,6 +7099,16 @@ def cmd_hold(a):
     beat_every, read_every = hold_intervals()
     next_beat = time.monotonic() + beat_every
     ask_id = recorded
+    # ALYDAS-1029, Gate 6 (criterion 4). The Ask comes before the hold's own
+    # commit, which records its id, so a branch origin will not take is found
+    # first: nothing is asked on the desk that origin could not then show held.
+    # A forced hold waits whatever the push does, so it is not checked here.
+    if not recorded and not a.force:
+        failed = push_landed()
+        if failed:
+            say_hold_not_pushed(path, a.slug, a.n, failed, a.force)
+            if not a.force:
+                sys.exit(NOT_PUSHED_EXIT)
     while not ask_id:
         try:
             raised = json.loads(desk_request(url, token, "POST", ASKS_PATH, body, timeout=HOLD_TIMEOUT_S))
@@ -6397,13 +7124,41 @@ def cmd_hold(a):
                 next_beat, _ = hold_wait(path, a.n, time.monotonic() + wait, beat_every, next_beat)
                 continue
             hold_say(f"the desk did not take the review question ({type(e).__name__}: {e})", token)
+            # ALYDAS-1029, S1 (D4). Held with no Ask is still held: on the branch too.
+            if save_hold(path, a.n, attempt, None, body):
+                commit_and_push_board(path, f"chore({a.slug}): hold at phase {a.n}")
             print(f"pipeline: nobody can answer on the desk, and phase {a.n} is blocked: "
                   + chat_close(a.slug, a.n))
             sys.exit(NO_DESK_EXIT)
-    if not recorded:
-        run = load(path)
-        phase_of(run, a.n)["hold"] = dict(phase_of(run, a.n).get("hold") or {}, attempt=attempt, ask=ask_id)
-        save(path, run)
+    # ALYDAS-1029, S1 (criterion 4). The Ask and its question on the ledger,
+    # then the run's board files committed and pushed, then a beat naming that
+    # commit, all before the wait: git alone says the run is held, and on
+    # what. A hold resumed on its recorded Ask commits only when its record
+    # changed (a hold from before this, with no question saved).
+    # Gate 6: and only once origin's branch has it. The hold is committed
+    # when its record changed or HEAD's ledger lacks it (a commit that failed
+    # before); either way HEAD is then pushed unless origin has it, tried
+    # twice. Failing, hold says so and exits NOT_PUSHED_EXIT, and holding
+    # again reads the recorded Ask back and pushes before it waits.
+    changed = save_hold(path, a.n, attempt, ask_id, body)
+    why = None
+    if changed or committed_hold(path, a.n) != phase_of(load(path), a.n).get("hold"):
+        why = commit_board(path, f"chore({a.slug}): hold at phase {a.n}")
+    if why:
+        failed = ("the branch", f"the board files were not committed: {why}")
+    elif not changed and origin_shows_hold(path, a.n):
+        failed = None  # resumed, and origin has this hold already: HEAD may have moved on
+    elif a.force:
+        failed = try_push()  # one try: the person ruled to hold anyway, and it waits either way
+    else:
+        failed = push_landed()
+    if failed:
+        say_hold_not_pushed(path, a.slug, a.n, failed, a.force)
+        if not a.force:
+            sys.exit(NOT_PUSHED_EXIT)
+    if changed:
+        directive = heartbeat(load(path), a.n, path=path)
+        obey(path, load(path), a.n, directive, ended_already=False, waiting=True)
     print(f"pipeline: waiting on the desk for phase {a.n}: {printable(body['question'])}")
     sys.stdout.flush()
 
@@ -6459,8 +7214,11 @@ def hold_answered(path, n, answer, ask, choices):
     sys.stdout.flush()
     # ALYDAS-17, S5 (D9). These beats are the hold's, so a budget stop is not
     # an exit here: the hold ends 0 on its answer, and the next command hears it.
+    # ALYDAS-1029, S1 (criterion 4, the lead's ruling). The close is committed
+    # and pushed as the hold was, so origin stops saying the phase is held.
+    answered = f"chore({load(path)['slug']}): phase {n} answered on the desk"
     if answer == APPROVE or answer.startswith(VARIANT):
-        stamp_phase(path, n, "done", waiting=True)
+        stamp_phase(path, n, "done", waiting=True, commit=answered)
     elif answer == SEND_BACK:
         # ALYDAS-175, S3. Running again, the note as its scene, the usual steps
         # afresh (cleared, so `phase start` seeds them), and the attempt moved
@@ -6479,7 +7237,7 @@ def hold_answered(path, n, answer, ask, choices):
             p["forced"] = hold.get("forced_over") or ""
         p["hold"] = {"attempt": attempt + 1}
         save(path, run)
-        stamp_phase(path, n, "start", note="sent back for another pass", waiting=True)
+        stamp_phase(path, n, "start", note="sent back for another pass", waiting=True, commit=answered)
     else:
         beat = beat_the_write(path)
         obey_the_write(path, beat, waiting=True)
@@ -7569,10 +8327,19 @@ def main():
 
     s = sub.add_parser("phase"); s.add_argument("slug"); s.add_argument("n", type=int)
     s.add_argument("event", choices=list(EVENT_TO_STATUS)); s.add_argument("--note"); s.add_argument("--force", metavar="REASON")
+    # ALYDAS-1029, wave 3 (criterion 9). The run's own ruling on Gate 4's verdict.
+    s.add_argument("--ruled", metavar="RULING",
+                   help="a run started from the desk: close Gate 4 over a NOT CONFIRMED verdict with the run's own "
+                        "ruling, logged as a decision (no amber); refused with any other problem, or outside such a run")
     s.set_defaults(fn=cmd_phase)
 
     s = sub.add_parser("note", help="write to a phase's story and record; every call beats"); s.add_argument("slug"); s.add_argument("n", type=int)
     s.add_argument("--summary"); s.add_argument("--next")
+    # ALYDAS-1029, S1. Where a Phase 2 or Gate 7 render was taken.
+    s.add_argument("--render", choices=list(RENDER_WHERE),
+                   help="where this phase's screens were rendered: desk (a route in the running desk) or elsewhere")
+    s.add_argument("--render-differs", dest="render_differs", metavar="TEXT",
+                   help=f"with --render elsewhere: what differs from the running desk (up to {RENDER_DIFFERS_MAX} characters)")
     s.add_argument("--plain", help="one sentence a newcomer understands; a phase cannot close without one")
     # ALYDAS-173, S2. Setting the scene.
     s.add_argument("--scene", help="where the story is as the phase starts: what we know coming in, what it answers")
@@ -7650,7 +8417,12 @@ def main():
     s = sub.add_parser("reply", help="answer a message a person sent this run from the desk; the desk files it under the message")
     s.add_argument("slug"); s.add_argument("message", help="the message's id, from the line that gave it"); s.add_argument("text"); s.set_defaults(fn=cmd_reply)
     s = sub.add_parser("log", help="a line in the run log; every call beats"); s.add_argument("slug"); s.add_argument("message"); s.add_argument("--phase", type=int)
-    s.add_argument("--kind", default="log", choices=["log", "dispatched", "landed", "decision", "wrong", "escalated"]); s.set_defaults(fn=cmd_log)
+    s.add_argument("--kind", default="log", choices=["log", "dispatched", "landed", "decision", "wrong", "escalated",
+                                                     "paused", "resumed"])
+    # ALYDAS-1029, S1 (I7). The line committed with the run's board files, and pushed.
+    s.add_argument("--commit", action="store_true",
+                   help="commit the run's board files alone with this line, and push them; exit 2 when the commit fails")
+    s.set_defaults(fn=cmd_log)
     s = sub.add_parser("usage"); s.add_argument("slug"); s.set_defaults(fn=cmd_usage)
     s = sub.add_parser("render"); s.add_argument("slug"); s.set_defaults(fn=cmd_render)
 
@@ -7694,6 +8466,13 @@ def main():
     s.set_defaults(fn=cmd_worktree)
     s = sub.add_parser("sweep", help="Phase 0: remove the worktrees recorded by runs that have reached the default branch")
     s.set_defaults(fn=cmd_sweep)
+    # ALYDAS-1029, wave 3 (criterion 10). The watcher's: the live run's ledger to origin.
+    s = sub.add_parser("tick", help="a desk-started run: commit the live run's board files (empty when unchanged) and "
+                                    f"push, once origin's copy of the branch is {TICK_MINUTES} minutes old (an unpushed commit is pushed, "
+                                    "not ticked over); writes no event; "
+                                    "skips, exit 0, mid-merge, rebase or cherry-pick, with the index locked, with no "
+                                    "live run on this branch, or at Phase 9")
+    s.set_defaults(fn=cmd_tick)
     s = sub.add_parser("status"); s.add_argument("slug"); s.add_argument("n", type=int, nargs="?"); s.set_defaults(fn=cmd_status)
     s = sub.add_parser("check"); s.add_argument("slug"); s.add_argument("n", type=int); s.set_defaults(fn=cmd_check)
 

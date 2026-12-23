@@ -38,7 +38,10 @@ WORK_ITEM_VARIABLE = "ALYDASH_WORK_ITEM"
 # cannot carry its start or budget into a case.
 RUN_START_VARIABLE = "ALYDASH_RUN_START"
 RUN_BUDGET_VARIABLE = "ALYDASH_RUN_BUDGET"
-RUN_VARIABLES = (RUN_START_VARIABLE, RUN_BUDGET_VARIABLE)
+# ALYDAS-1029, S1. And the model the runner chose, which a suite run on a
+# Sandboxed machine would otherwise inherit.
+RUN_MODEL_VARIABLE = "ALYDASH_RUN_MODEL"
+RUN_VARIABLES = (RUN_START_VARIABLE, RUN_BUDGET_VARIABLE, RUN_MODEL_VARIABLE)
 
 # urllib reads these from the environment. They are taken out of every run so
 # a proxy on the machine running the suite cannot decide where a request goes,
@@ -118,6 +121,18 @@ class Recorder(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+
+# ALYDAS-1029, S1 (I2). A step done or dropped carries the UTC time it was
+# ticked. The cases written before it check that time is there and has the
+# shape, then compare the rest of the step as they always did.
+AT_SHAPE = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$"
+
+
+def without_at(case, step):
+    step = dict(step)
+    case.assertRegex(step.pop("at", None) or "", AT_SHAPE, f"a ticked step has no ISO time: {step}")
+    return step
 
 
 class SixServer(ThreadingHTTPServer):
@@ -407,7 +422,9 @@ const document = { getElementById: (id) => byId[id] || null, createElement: (tag
   querySelector: (selector) => (selector === 'details > summary' ? summary : null) };
 vm.runInNewContext(code, { document, location: { hash: '' }, history: { replaceState() {} } });
 const drawn = { short: byId.short.removed ? null : byId.short.innerHTML,
-  rail: byId.rail.children.map((tab) => tab.innerHTML), panels: {}, log: byId.log.innerHTML };
+  rail: byId.rail.children.map((tab) => tab.innerHTML), panels: {}, log: byId.log.innerHTML,
+  // ALYDAS-1029, S1. The header and the totals strip, for the model they name.
+  head: byId.head.innerHTML, strip: byId.strip.innerHTML };
 for (const panel of byId.panels.children) drawn.panels[panel.id] = panel.innerHTML;
 process.stdout.write(JSON.stringify(drawn));
 """
@@ -2428,9 +2445,9 @@ class HeartbeatCase(ScratchRunCase):
         self.assertEqual(steps(bodies[0], 5)[1]["state"], "doing")
         self.assertEqual(steps(bodies[0], 5)[1]["sub"], "fixing the setup")
         self.assertEqual(steps(bodies[1], 5)[1]["sub"], "fixing it")
-        self.assertEqual(steps(bodies[2], 5)[1], {"text": pipeline_module().PHASE_STEPS[5][1], "state": "done", "sub": "fixing it"})
+        self.assertEqual(without_at(self, steps(bodies[2], 5)[1]), {"text": pipeline_module().PHASE_STEPS[5][1], "state": "done", "sub": "fixing it"})
         self.assertEqual(steps(bodies[3], 5)[-1], {"text": "One more", "state": "todo"})
-        self.assertEqual(steps(bodies[4], 0), [{"text": "Late frame step", "state": "done"}])
+        self.assertEqual([without_at(self, step) for step in steps(bodies[4], 0)], [{"text": "Late frame step", "state": "done"}])
         # Without a desk, a step sends nothing and still lands.
         out = self.run_pipeline("step", "scratch", "5", "3", "doing")
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -2570,9 +2587,9 @@ class HeartbeatCase(ScratchRunCase):
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             [body] = desk.bodies()
         self.assertIn("phase 0 step 2 dropped", out.stdout)
-        self.assertEqual(self.steps_of(0)[1], {"text": usual[1], "state": "dropped", "sub": why})
+        self.assertEqual(without_at(self, self.steps_of(0)[1]), {"text": usual[1], "state": "dropped", "sub": why})
         self.assertEqual(len(self.steps_of(0)), len(usual))
-        self.assertEqual(body["ledger"]["phases"][0]["story"]["steps"][1], {"text": usual[1], "state": "dropped", "sub": why})
+        self.assertEqual(without_at(self, body["ledger"]["phases"][0]["story"]["steps"][1]), {"text": usual[1], "state": "dropped", "sub": why})
         # Its reason is not blanked afterwards: the desk refuses a dropped step with none.
         before = self.board_bytes()
         out = self.run_pipeline("step", "scratch", "0", "2", "--sub", " ")
@@ -3033,7 +3050,7 @@ class HeartbeatCase(ScratchRunCase):
             out = self.run_pipeline("step", "scratch", "0", "2", "dropped", "--sub", "\x1b[31mNot needed‮", env=env)
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             [body] = desk.bodies()
-            self.assertEqual(body["ledger"]["phases"][0]["story"]["steps"][1],
+            self.assertEqual(without_at(self, body["ledger"]["phases"][0]["story"]["steps"][1]),
                              {"text": usual[1], "state": "dropped", "sub": "[31mNot needed"})
             self.assertEqual(desk_refusals(self, [body]), [None])
             # Rewritten afterwards to a line that cleans to nothing: refused the same.
@@ -3115,7 +3132,7 @@ class HeartbeatCase(ScratchRunCase):
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             there += 1
             self.assertEqual(len(self.steps_of(0)), there)
-            self.assertEqual(self.steps_of(0)[-1], {"text": text, "state": "dropped", "sub": "Not needed."})
+            self.assertEqual(without_at(self, self.steps_of(0)[-1]), {"text": text, "state": "dropped", "sub": "Not needed."})
         out = self.run_pipeline("step", "scratch", "0", "2", "dropped")
         self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
         self.assertEqual(out.stderr.strip(), 'pipeline: a dropped step says why: step scratch 0 2 dropped --sub "<why>"')
@@ -3745,7 +3762,8 @@ class HeartbeatCase(ScratchRunCase):
         note = subcommands(build_parser())["note"]
         flags = sorted(a.option_strings[-1] for a in note._actions
                        if a.option_strings and a.nargs != 0 and not a.choices and a.dest not in ("help", "root"))
-        self.assertEqual(len(flags), 19, flags)
+        # ALYDAS-1029 added --render-differs, the twentieth.
+        self.assertEqual(len(flags), 20, flags)
         self.init_scratch()
         self.assertEqual(self.run_pipeline("note", "scratch", "2", "--summary", "seeded").returncode, 0)
         boards = os.path.join(self.root, "boards")
@@ -5861,6 +5879,16 @@ class HoldHelpers:
     def of(desk, method, path):
         return [r for r in desk.requests if r["method"] == method and r["path"].split("?", 1)[0] == path]
 
+    def assert_held(self, hold, attempt, ask, n=2):
+        """ALYDAS-1029, S1 (I2). The hold record: `attempt` and `ask` compared
+        as the cases always did, then the fingerprint, the question and the
+        time it was saved, and no other key."""
+        self.assertEqual({key: hold.get(key) for key in ("attempt", "ask")}, {"attempt": attempt, "ask": ask})
+        self.assertEqual(hold.get("fingerprint"), f"hold:{n}:{attempt}")
+        self.assertTrue(isinstance(hold.get("question"), str) and hold["question"].strip(), hold)
+        self.assertRegex(hold.get("at") or "", AT_SHAPE)
+        self.assertEqual(set(hold), {"attempt", "ask", "fingerprint", "question", "at"})
+
     def asking_desk(self):
         return Listener(routes={("POST", "/api/asks"): (201, {"ask": dict(self.ASK)}),
                                 ("GET", "/api/asks"): (200, {"ask": dict(self.ASK)})})
@@ -6014,7 +6042,7 @@ class HoldCase(HoldHelpers, ScratchRunCase):
             code, out, err = self.finish(self.start_hold(self.desk_env(desk)))
         self.assertEqual(code, 5, out + err)
         self.assertEqual(self.board()["phases"][2]["status"], "blocked")
-        self.assertEqual(self.board()["phases"][2]["hold"], {"attempt": 1, "ask": "ask-1"})
+        self.assert_held(self.board()["phases"][2]["hold"], 1, "ask-1")
         blocked_before = self.events_text().count('"event": "blocked"')
         with self.a_desk_that_would_raise_another() as desk:
             proc = self.start_hold(self.desk_env(desk))
@@ -6027,7 +6055,7 @@ class HoldCase(HoldHelpers, ScratchRunCase):
         self.assertEqual({r["path"] for r in self.of(desk, "GET", "/api/asks")}, {"/api/asks?id=ask-1&run=scratch"})
         phase = self.board()["phases"][2]
         self.assertEqual(phase["status"], "done")
-        self.assertEqual(phase["hold"], {"attempt": 1, "ask": "ask-1"})
+        self.assert_held(phase["hold"], 1, "ask-1")
         self.assertEqual(self.events_text().count('"event": "blocked"'), blocked_before,
                          "resuming the wait is not a second blocked boundary")
 
@@ -6044,7 +6072,7 @@ class HoldCase(HoldHelpers, ScratchRunCase):
             proc.kill()
             proc.communicate(timeout=10)
         self.assertEqual(self.board()["phases"][2]["status"], "blocked")
-        self.assertEqual(self.board()["phases"][2]["hold"], {"attempt": 1, "ask": "ask-1"})
+        self.assert_held(self.board()["phases"][2]["hold"], 1, "ask-1")
         with self.a_desk_that_would_raise_another() as desk:
             # Answered on the desk while nothing was waiting.
             desk.answer("GET", "/api/asks", 200, self.answered("variant-3", "Decided", "C after all."))
@@ -6100,7 +6128,8 @@ class HoldCase(HoldHelpers, ScratchRunCase):
             code, out, err = self.finish(self.start_hold(self.desk_env(desk)))
         self.assertEqual(code, 4, out + err)
         self.assertEqual(self.board()["phases"][2]["status"], "blocked")
-        self.assertEqual(self.board()["phases"][2]["hold"], {"attempt": 1})
+        # ALYDAS-1029, S1 (D4). Held with no Ask: the record says so, with the question.
+        self.assert_held(self.board()["phases"][2]["hold"], 1, None)
         with self.asking_desk() as desk:
             proc = self.start_hold(self.desk_env(desk))
             self.reads_back(desk)
@@ -8228,7 +8257,7 @@ class HoldForceCase(HoldHelpers, ScratchRunCase):
             code, out, err = self.finish(self.start_hold(self.desk_env(desk), n="4"))
         self.assertEqual(code, 5, out + err)
         before = self.board()["phases"][4]
-        self.assertEqual(before["hold"], {"attempt": 1, "ask": "ask-1"})
+        self.assert_held(before["hold"], 1, "ask-1", n=4)
         events_before = self.events_text()
         desk, code, out, err = self.hold_4("--force", self.FORCE, answer=self.answered("approve", "Decided"))
         self.assertEqual(code, 0, out + err)
@@ -8237,7 +8266,7 @@ class HoldForceCase(HoldHelpers, ScratchRunCase):
         phase = self.board()["phases"][4]
         self.assertEqual(phase["status"], "done")
         self.assertFalse(phase.get("forced"))
-        self.assertEqual(phase["hold"], {"attempt": 1, "ask": "ask-1"})
+        self.assert_held(phase["hold"], 1, "ask-1", n=4)
         self.assertNotIn(self.FORCE, self.events_text()[len(events_before):])
 
 
@@ -8268,9 +8297,15 @@ class HoldG6Case(HoldHelpers, ScratchRunCase):
         self.phase_2_ready()
         self.counting_refusals()
         with self.asking_desk() as desk:
+            # ALYDAS-1029, S1. The pushes counted as each request reaches the
+            # desk: one before the Ask is raised, and one more after it, for
+            # the commit of the board files that records the hold.
+            desk.server.watch = self.push_count
             proc = self.start_hold(self.desk_env(desk), "--force", self.FORCE)
             self.reads_back(desk)
-            self.assertEqual(self.push_count(), 1, "hold pushed more than once before it asked")
+            raised = next(i for i, r in enumerate(desk.requests) if r["method"] == "POST" and r["path"] == "/api/asks")
+            self.assertEqual(desk.observed[raised], 1, "hold pushed more than once before it asked")
+            self.assertEqual(self.push_count(), 2, "the board commit after the Ask was not pushed once")
             desk.answer("GET", "/api/asks", 200, self.answered("approve", "Approved"))
             code, out, err = self.finish(proc)
         self.assertEqual(code, 0, out + err)
@@ -8283,7 +8318,7 @@ class HoldG6Case(HoldHelpers, ScratchRunCase):
             desk.answer("GET", "/api/asks", 401, {"error": "no"})
             code, out, err = self.finish(self.start_hold(self.desk_env(desk)))
         self.assertEqual(code, 5, out + err)
-        self.assertEqual(self.board()["phases"][2]["hold"], {"attempt": 1, "ask": "ask-1"})
+        self.assert_held(self.board()["phases"][2]["hold"], 1, "ask-1")
         self.counting_refusals()
         self.commit("later.txt")
         with self.asking_desk() as desk:
@@ -8759,7 +8794,7 @@ class HoldGateSixCase(HoldHelpers, ScratchRunCase):
         with self.asking_desk() as desk:
             desk.answer("GET", "/api/asks", 401, {"error": "no"})
             self.assertEqual(self.finish(self.start_hold(self.desk_env(desk)))[0], 5)
-        self.assertEqual(self.board()["phases"][2]["hold"], {"attempt": 1, "ask": "ask-1"})
+        self.assert_held(self.board()["phases"][2]["hold"], 1, "ask-1")
 
     def test_a_stop_on_the_resuming_beat_wins_over_an_answer_read_after_it(self):
         """A person pressed Stop while nothing waited, and the Ask was answered
@@ -8933,7 +8968,7 @@ class HoldGateEightCase(HoldHelpers, ScratchRunCase):
         self.assertEqual({json.loads(r["raw"])["fingerprint"] for r in raised}, {"hold:2:1"})
         self.assertGreaterEqual(raised[1]["at"] - raised[0]["at"], 1.9)
         self.assertGreaterEqual(len(beats), 3, "it beat while it waited")
-        self.assertEqual(self.board()["phases"][2]["hold"], {"attempt": 1, "ask": "ask-1"})
+        self.assert_held(self.board()["phases"][2]["hold"], 1, "ask-1")
         self.assertEqual(self.board()["phases"][2]["status"], "done")
 
     def test_a_stop_while_a_429_is_waited_out_still_stops(self):
@@ -9773,6 +9808,76 @@ class DeskPricesBeatCase(ScratchRunCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertNotIn("prices", out.stderr)
         self.assertEqual(sorted(os.listdir(self.tmp.name)), ["docs"])
+
+
+class ModelBeatCase(ScratchRunCase):
+    """ALYDAS-1029, S1 (I2). What a beat says about the model a session used,
+    the model the person chose, and when each step was ticked."""
+
+    def board(self):
+        with open(os.path.join(self.root, "boards", "2026-09-13-scratch.json")) as f:
+            return json.load(f)
+
+    def a_run(self):
+        self.init_scratch()
+        run = self.board()
+        run["phases"][0]["telemetry"] = {"model": "claude-sonnet-5-5", "models": [
+            {"model": "claude-sonnet-5-5", "role": "main"}, {"model": "claude-fable-5-2", "role": "advisor"}]}
+        run["phases"][1]["telemetry"] = {"model": "claude-opus-5-5", "models": [
+            {"model": "claude-opus-5-5", "role": "main"}, {"model": "claude-haiku-5-5", "role": "subagent"}]}
+        run["model"] = "claude-opus-5-5"
+        run["chosen_model"] = "claude-opus-5-5"
+        return run
+
+    def test_the_beat_names_the_model_every_model_and_the_chosen_one(self):
+        body = pipeline_module().beat_body(self.a_run(), 1, "start", False)
+        self.assertEqual(body["model"], "claude-opus-5-5")
+        self.assertEqual(body["chosenModel"], "claude-opus-5-5")
+        self.assertEqual(body["models"], [{"model": "claude-sonnet-5-5", "role": "main"},
+                                          {"model": "claude-fable-5-2", "role": "advisor"},
+                                          {"model": "claude-opus-5-5", "role": "main"},
+                                          {"model": "claude-haiku-5-5", "role": "subagent"}])
+
+    def test_with_no_chosen_model_the_beat_sends_no_chosen_model(self):
+        run = self.a_run()
+        run["chosen_model"] = None
+        run["model"] = None
+        body = pipeline_module().beat_body(run, 1, "start", False)
+        self.assertNotIn("chosenModel", body)
+        self.assertNotIn("model", body)
+
+    def test_the_model_fields_are_cut_to_the_desk_s_bounds(self):
+        hb = pipeline_module().HEARTBEAT_BOUNDS
+        self.assertEqual((hb["model"], hb["chosenModel"], hb["models"]), (64, 64, 8))
+        run = self.a_run()
+        run["model"] = "claude-" + "x" * 100
+        run["phases"][2]["telemetry"] = {"models": [{"model": f"claude-m-{i}", "role": "subagent"} for i in range(12)]}
+        body = pipeline_module().beat_body(run, 1, "start", False)
+        self.assertEqual(len(body["model"]), 64)
+        self.assertEqual(len(body["models"]), 8)
+
+    def test_a_step_ticked_done_or_dropped_carries_its_time_on_the_ledger_and_the_beat(self):
+        self.init_scratch()
+        self.assertEqual(self.run_pipeline("phase", "scratch", "0", "start").returncode, 0)
+        out = self.run_pipeline("step", "scratch", "0", "2", "done")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        steps = self.board()["phases"][0]["steps"]
+        at = without_at(self, steps[1]) and steps[1]["at"]
+        self.assertNotIn("at", steps[0], "a step still doing has no tick time")
+        self.assertNotIn("at", steps[2], "a step still to do has no tick time")
+        # A later line under the step does not move its time.
+        time.sleep(0.01)
+        self.assertEqual(self.run_pipeline("step", "scratch", "0", "2", "--sub", "later").returncode, 0)
+        self.assertEqual(self.board()["phases"][0]["steps"][1]["at"], at)
+        # Dropped also stamps it; and the close stamps the step it finishes.
+        self.assertEqual(self.run_pipeline("step", "scratch", "0", "3", "dropped", "--sub", "not needed").returncode, 0)
+        without_at(self, self.board()["phases"][0]["steps"][2])
+        body = pipeline_module().beat_body(self.board(), 0, None, False)
+        sent = body["ledger"]["phases"][0]["story"]["steps"]
+        self.assertEqual(sent[1]["at"], at)
+        self.assertNotIn("at", sent[0])
+        self.assertLessEqual(len(sent[1]["at"]), pipeline_module().LEDGER_BOUNDS["stepAt"])
+        self.assertEqual(pipeline_module().LEDGER_BOUNDS["stepAt"], 40)
 
 
 if __name__ == "__main__":

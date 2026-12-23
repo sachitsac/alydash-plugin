@@ -752,7 +752,7 @@ class TestDocsTeachTheHold(unittest.TestCase):
     def test_the_scan_reads_the_codes_hold_exits_with(self):
         """A floor, so a scan that read nothing cannot pass the case below."""
         codes = hold_exit_codes()
-        for named in ("STOP_EXIT", "NO_DESK_EXIT", "READ_REFUSED_EXIT"):
+        for named in ("STOP_EXIT", "NO_DESK_EXIT", "READ_REFUSED_EXIT", "NOT_PUSHED_EXIT"):
             self.assertIn(getattr(pipeline, named), codes, named)
 
     def test_skill_md_says_what_every_hold_exit_code_means(self):
@@ -769,7 +769,8 @@ class TestDocsTeachTheHold(unittest.TestCase):
         body = section(read("SKILL.md"), self.WAITS) or ""
         bullets = {int(c): " ".join(words.split()) for c, words in re.findall(r"^- \*\*(\d+)\*\*,([^\n]*)", body, re.M)}
         for code, opening in ((0, "answered"), (pipeline.STOP_EXIT, "stopped"), (pipeline.NO_DESK_EXIT, "no desk"),
-                              (pipeline.READ_REFUSED_EXIT, "the desk refused to read the answer back")):
+                              (pipeline.READ_REFUSED_EXIT, "the desk refused to read the answer back"),
+                              (pipeline.NOT_PUSHED_EXIT, "not pushed")):
             with self.subTest(code=code):
                 self.assertTrue(bullets.get(code, "").startswith(opening), f"- **{code}** opens {bullets.get(code)!r}")
 
@@ -1374,6 +1375,48 @@ class TestTheDocsTeachTheGate8Refusals(unittest.TestCase):
         self.assertIn("a pure rename is 0 added and 0 removed", gates)
         self.assertIn("`review record` runs only while Phase 8 is running or held", gates)
         self.assertIn("runs only while Phase 8 is running or held", self.flat(read("SKILL.md")))
+
+
+class TestTheDocsSayWhatAlydas1029Added(unittest.TestCase):
+    """ALYDAS-1029, S1 (criteria 6, 7 and 8). The rules this run added, said
+    where an agent reads them."""
+
+    @staticmethod
+    def flat(text):
+        return " ".join(text.split())
+
+    def test_skill_md_says_a_ruling_outside_a_hold_is_logged_as_a_decision(self):
+        """D8, word for word."""
+        self.assertIn("A ruling taken outside a hold, in chat or on an Ask, is logged with `log --kind decision` "
+                      "even when the design doc records it: the run log is what the desk shows.",
+                      self.flat(read("SKILL.md")))
+
+    def test_skill_md_says_start_the_phase_first_and_tick_each_step_as_it_finishes(self):
+        said = self.flat(read("SKILL.md"))
+        self.assertIn("Start a phase (`phase <slug> <n> start`) before its work begins, and tick each step as it "
+                      "finishes, not all at the end", said)
+        self.assertIn("Steps ticked together at the end", said)
+
+    def test_skill_md_names_render_and_commit_and_the_new_kinds(self):
+        pieces = self.flat(" ".join(pipe_lines(read("SKILL.md"))))
+        for words in ("note <slug> <n> --render desk", "--render elsewhere --render-differs",
+                      "--kind paused --commit"):
+            with self.subTest(words=words):
+                self.assertIn(words, pieces)
+
+    def test_board_md_names_the_mark_the_new_kinds_and_the_hold_s_commit(self):
+        said = self.flat(read("references", "board.md"))
+        self.assertIn('marked "Steps ticked together at the end"', said)
+        self.assertIn("`log <slug> \"message\" --kind paused\\|resumed --commit`", said)
+        self.assertIn("commits the run's board files alone (`chore(<slug>): hold at phase <n>`)", said)
+
+    def test_prototype_and_ui_gate_say_renders_on_a_machine_come_from_the_running_desk(self):
+        for parts, n in ((("references", "prototype.md"), 2), (("references", "ui-gate.md"), 7)):
+            with self.subTest(doc=parts[-1]):
+                said = self.flat(read(*parts))
+                self.assertIn("taken from a route in the running desk", said)
+                self.assertIn(f"note <slug> {n} --render elsewhere --render-differs", said)
+                self.assertIn("Rendered outside the desk" if n == 2 else "which the hold's question then names", said)
 
 
 class TestTheDocsTeachScreenshotsFromDisk(unittest.TestCase):

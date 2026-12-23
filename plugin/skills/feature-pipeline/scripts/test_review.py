@@ -1046,5 +1046,41 @@ class TestPureParts(unittest.TestCase):
         self.assertEqual(probs, [])
 
 
+class TestABoardCommitLeavesTheReview(ReviewCase):
+    """ALYDAS-1029, S1 (D4). A hold now commits the run's own board files, so
+    a commit of those alone after `review record` does not make the record
+    stale; a commit that touches any other file still does."""
+
+    BOARD = ("docs/boards/2026-09-13-scratch.json", "docs/boards/2026-09-13-scratch.html",
+             "docs/boards/2026-09-13-scratch.events.jsonl")
+
+    def test_a_commit_of_the_board_files_alone_leaves_the_record_current(self):
+        self.ready()
+        self.assertEqual(self.record(a_review()).returncode, 0)
+        self.git("add", *self.BOARD)
+        self.git("commit", "-q", "-m", "chore(scratch): hold at phase 8")
+        self.assertNotEqual(self.git("rev-parse", "HEAD"), self.recorded()["head"])
+        self.assertCloses(self.close())
+
+    def test_a_commit_of_the_board_files_and_one_other_file_makes_it_stale(self):
+        self.ready()
+        self.assertEqual(self.record(a_review()).returncode, 0)
+        reviewed = self.recorded()["head"]
+        self.lines("src/c.ts", 2)
+        self.git("add", "src/c.ts", *self.BOARD)
+        self.git("commit", "-q", "-m", "the board and a fix")
+        out = self.close()
+        self.assertRefused(out, f"the review was recorded at {reviewed[:12]}")
+
+    def test_another_run_s_board_files_make_it_stale(self):
+        """Only this run's own board files are left out, not any board."""
+        self.ready()
+        self.assertEqual(self.record(a_review()).returncode, 0)
+        self.write(os.path.join("docs", "boards", "2026-09-13-other.json"), "{}\n")
+        self.git("add", "docs/boards/2026-09-13-other.json")
+        self.git("commit", "-q", "-m", "another run's board")
+        self.assertRefused(self.close())
+
+
 if __name__ == "__main__":
     unittest.main()

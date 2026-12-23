@@ -5,6 +5,8 @@ import type { DeskAnswer } from './lib/desk.mjs';
 
 export const SCOPES: string;
 export const RUNNER_SCOPE: string;
+// ALYDAS-1029, S2: Read runs, asked last and never unlisted.
+export const RUN_READ_SCOPE: string;
 export const POLL_TIMEOUT_MS: number;
 export const NOT_A_REPO: string;
 

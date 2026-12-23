@@ -14,6 +14,8 @@ export type Usage = {
 };
 
 export const PRICES: Readonly<Record<string, readonly number[]>>;
+// ALYDAS-1029, S4. A model's long-prompt tier: [over, figures].
+export const LONG_PRICES: Readonly<Record<string, readonly [number, readonly number[]]>>;
 export const READ_MAX_BYTES: number;
 export const SUBAGENTS_MAX: number;
 export const TOKENS_MAX: number;

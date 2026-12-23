@@ -121,7 +121,8 @@ first, Closes`.
 the source; rule CONFIRMED / PARTIALLY CONFIRMED / NOT CONFIRMED /
 UNVERIFIABLE; append under `## Brief verification`. Any NOT CONFIRMED stops
 the run and goes to the user; close with `--force "<their decision>"` once
-they have ruled. Board table: `Claim, Verdict, Carried into the slices`.
+they have ruled. A run started from the desk rules itself with
+`--ruled "<the run's ruling>"` or holds Gate 4 for a person (`gates.md` §1). Board table: `Claim, Verdict, Carried into the slices`.
 
 ## §5 Dispatch
 

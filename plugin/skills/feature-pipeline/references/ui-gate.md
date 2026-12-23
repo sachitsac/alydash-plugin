@@ -152,6 +152,12 @@ changed against the merge-base, and `ui-gate record` puts them on the board.
 
 ## Measuring, at Phase 7
 
+On a machine (`ALYDASH_RUN_START` set), Gate 7's screenshots are taken from a
+route in the running desk, with its own font and shell. Record where with
+`note <slug> 7 --render desk`, or `note <slug> 7 --render elsewhere --render-differs "<what differs>"`,
+which the hold's question then names; `hold <slug> 7` and `phase <slug> 7 done`
+there refuse without it.
+
 Gate 7 starts the real app anyway. While it is up, measure every screen the
 run touched, in each of its states. The module is `scripts/ui_measure.mjs`,
 beside the script. It opens the page in four new browser contexts (desktop

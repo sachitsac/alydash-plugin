@@ -40,7 +40,9 @@ Commit all three with the phase's other artifacts.
 | `review record <slug>` | Gate 8's `measurements/<date>-<slug>-review.json`, checked, each changed file's lines counted from the merge-base to HEAD and filed into its area, written on Phase 8 as `review` for the desk (a rename once, under its new path); refused whole (exit 2, nothing written) when the file is not well formed, the record is over 48 KB, or Phase 8 is not running or held; `references/gates.md` § Gate 4 |
 | `table <slug> <n> --columns "a,b" --row "x\|y" [--replace]` | the phase's one table (evidence items, slices, verdicts, mutations) |
 | `defer <slug> --item --needs` | the Deferred tab |
-| `log <slug> "message" [--phase n] [--kind dispatched\|landed\|decision\|wrong\|escalated]` | a free-text run-log entry; use it for a user's ruling, an escalation, a wave dispatched or landed |
+| `log <slug> "message" [--phase n] [--kind dispatched\|landed\|decision\|wrong\|escalated\|paused\|resumed]` | a free-text run-log entry; use it for a user's ruling, an escalation, a wave dispatched or landed. `paused` and `resumed` are the machine's own |
+| `log <slug> "message" --kind paused\|resumed --commit` | the line, then a commit of the run's board files alone (`chore(<slug>): <message>`), pushed when the branch is one the pipeline pushes; on `main` or another branch it never pushes, nothing is committed. Exit 2 when the commit fails, saying why; the line stays on the ledger. Exit 7 when the push fails twice, in one stderr line; the line stays in the commit |
+| `note <slug> <n> --render desk\|elsewhere [--render-differs "..."]` | where Phase 2's or Gate 7's screens were rendered: `desk` for a route in the running desk, `elsewhere` with what differs (up to 120 characters), which the hold's question then ends with ("Rendered outside the desk: ..."). On a machine (`ALYDASH_RUN_START` set), `hold <slug> 2` and `hold <slug> 7` refuse a phase with no render recorded, exit 2, except a hold resuming the Ask it already raised; `phase <slug> 7 done` refuses the same, since Gate 7 is not held by default, and its `--force` does not go past it |
 | `set <slug> <key> <value>` | scalar fields: branch, goal, title, goal_path; `holds`, the phases that wait (`2,8` or `none`); and `set <slug> budget 10`, the run's budget in dollars, which the desk takes from the run's first beat only |
 | `usage <slug>` | recompute telemetry and print it |
 | `render <slug>` | re-render the HTML |
@@ -64,7 +66,8 @@ start a preview build, and their beat names a commit only once origin has it:
 - `story`, every call;
 - `log`, every call;
 - `review record`, every call that records;
-- `hold`, as it blocks the phase and every 20 s while it waits; it pushes (**push**) before its file check, and a hold the check refuses beats nothing;
+- `hold`, as it blocks the phase and every 20 s while it waits; it pushes (**push**) before its file check, and a hold the check refuses beats nothing. Once the Ask is raised (or could not be), it saves the hold (`attempt`, `fingerprint`, `ask`, `question`, `at`), commits the run's board files alone (`chore(<slug>): hold at phase <n>`), pushes again (**push**, tried once more if it fails) and beats, all before it waits; an answer is committed and pushed the same way (`chore(<slug>): phase <n> answered on the desk`). A push that fails twice, there or before the Ask is raised, is a `wrong` line on the run log and exit 7 with no wait (`--force` waits anyway), and holding again pushes before it waits. Nothing is committed on a branch the pipeline never pushes;
+- `log --commit`: **push**, after its commit, tried once more if it fails;
 - `wait`, every 20 s while it waits for a person to extend the budget;
 
 A note reports the phase the run is in, not the phase noted.
@@ -148,6 +151,13 @@ Technical (summary, decided, measured, wrong, overruled, the table) is where
 shorthand may live: codes, counts, file paths. It is still read, so keep it
 exact.
 
+Each step keeps the time it was ticked (`at`, written once when it turns done
+or dropped). A phase whose steps (three or more, every one done or dropped)
+were all ticked within 15 seconds of each other is marked "Steps ticked
+together at the end" under its step list, on the board and on the desk: the
+work was done first and the steps ticked afterwards, so the page did not move
+with it. Start the phase before its work and tick each step as it finishes.
+
 ## Status vocabulary
 
 `pending`, `active` (running), `done` (a gate shows "passed"), `failed`,
@@ -217,15 +227,15 @@ failure is recorded in the JSON and the board still renders.
 | 1 | a design doc exists |
 | 2 | the design doc has `## Phase 2 verdict` and a prototype artifact was recorded (or the phase was skipped with a note) |
 | 3 | a plan exists and names the test written first |
-| 4 | the plan has `## Brief verification` with verdicts; a NOT CONFIRMED needs `--force` carrying the user's decision |
+| 4 | the plan has `## Brief verification` with verdicts; a NOT CONFIRMED needs `--force` carrying the user's decision, or in a desk-started run `--ruled` carrying the run's own ruling (logged as a decision) or `hold <slug> 4` |
 | 5 | every task report has a fenced block with failing output |
 | 6 | the residuals doc has a fenced block with failing output |
-| 7 | the evidence doc references a screenshot, or states there is no runnable surface |
+| 7 | the evidence doc references a screenshot, or states there is no runnable surface; on a machine, a render recorded with `note <slug> 7 --render` (a `--force` does not go past this one) |
 | 8 | the review doc rules findings blocks / fix-now / defer; Phase 8 carries a well-formed review record (`review record <slug>`) made at HEAD; and, when the run changed a rendered surface, every screen's UI gate report passes its check and says Approve (a run that changed none records `ui-gate skip <slug> --reason "..."`) |
 | 9 | the resume doc exists |
 
 `phase ... done --force "reason"` closes past any of these, the plain line
-included; the reason is recorded and shown in amber, and the desk's log says
+included, except Gate 7's render on a machine; the reason is recorded and shown in amber, and the desk's log says
 the phase was closed by hand. `hold` runs the same checks before it asks, and
 `hold --force` goes past none of them, a step still todo included: a held
 phase gets past one only by ticking or dropping it. `failed`, `blocked` and

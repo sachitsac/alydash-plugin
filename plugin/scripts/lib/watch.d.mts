@@ -4,12 +4,16 @@ import type { SessionState } from './session.mjs';
 export const WATCH_TICK_MS: number;
 export const PULSE_MS: number;
 export const STARTING_MS: number;
+export const TICK_TIMEOUT_MS: number;
+export function tickTimeout(env: Record<string, string | undefined> | undefined): number;
 
 export type WatchJob = {
   dataDir: string;
   desk: string;
   repo: string;
   stateFile: string;
+  // ALYDAS-1029, S8: the session's cwd, where the ledger's tick runs.
+  cwd: string;
   pid: number;
   started: string;
   nonce: string;
@@ -33,6 +37,11 @@ export function watchStep(input: {
   lastPulseAt: number | null;
   alive?: (pid: number) => boolean;
 }): 'exit' | 'pulse' | 'wait';
+export function tickDue(input: {
+  runStart: string | null | undefined;
+  cwd: string | null | undefined;
+  running: boolean;
+}): boolean;
 export function pulseBody(state: Pick<SessionState, 'run'> & Partial<SessionState>, builders?: readonly PluginBuilder[] | null, the?: { told?: boolean }): {
   run: string;
   agent: string;

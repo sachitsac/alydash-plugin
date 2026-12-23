@@ -68,8 +68,26 @@ export type SandboxState = {
   worktree: string;
   session: string;
   step: string;
+  // ALYDAS-1029, S2: the model its session runs on, kept for the resume.
+  model?: string;
   [key: string]: unknown;
 };
+// ALYDAS-1029, S2: the model, and the machine's pause and resume on the ledger.
+export function machineModel(given: { start: { model?: string | null } | null | undefined; state: Readonly<Record<string, unknown>> | null | undefined }): string;
+export const RUN_MODEL: 'ALYDASH_RUN_MODEL';
+export function withRunModel<E extends Record<string, string | undefined>>(env: E, model: string): E & { ALYDASH_RUN_MODEL: string };
+export function machineLogArgs(held: { root: string; slug: string }, kind: 'paused' | 'resumed'): string[];
+export function machineLogFailed(kind: 'paused' | 'resumed', err: unknown): string;
+export type LogRun = (args: string[]) => Promise<{ ok: boolean; err?: string }>;
+export function pauseInOrder<P>(given: { held: { root: string; slug: string } | null; log: LogRun; push: () => Promise<P>; say?: (line: string) => void }): Promise<{ line: string | null; pushed: P }>;
+export function resumeInOrder<C>(given: { state: { paused?: unknown } | null | undefined; held: { root: string; slug: string } | null; log: LogRun; carry: () => Promise<C>; say?: (line: string) => void }): Promise<{ line: string | null; carried: C }>;
+// Gate 8 (desk D-1): a hold that could not be pushed at the boot after a pause for it.
+export const HOLD_NOT_PUSHED_EXIT: 7;
+export const HOLD_NOT_PUSHED: string;
+export function notPushedAgain(given: { paused: { why?: unknown; phase?: unknown } | null | undefined; why: string | null; phase: number | null | undefined }): boolean;
+export function heldRunEnd(held: { slug: string; n: number }, start: string, reply: string): { run: string; agent: string; statusLine: string; start: string; ended: true; reply: string };
+export const REPLY_MAX: number;
+export function holdNotPushedReply(n: number, events: ReadonlyArray<{ phase?: unknown; event?: unknown; note?: unknown } | null> | null | undefined, lost?: string | null): string;
 export type StateRead = { kind: 'none' } | { kind: 'corrupt' } | { kind: 'ok'; state: SandboxState };
 export function stateOf(fileText: string | null | undefined): StateRead;
 

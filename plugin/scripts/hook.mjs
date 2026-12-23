@@ -109,7 +109,7 @@ import { DESK_TIMEOUT_MS, connectionOf, deskUrl, postJson, probeConnection } fro
 import { REPLY_PATH, heldSecrets, repliedFile, turnReplies } from './lib/reply.mjs';
 import { repoOf } from './lib/repo.mjs';
 import { endRecord, leavesOpen, leftForWrapUp } from './lib/carry-on.mjs';
-import { heldPhase } from './lib/runner.mjs';
+import { PIPELINE_SCRIPT, heldPhase } from './lib/runner.mjs';
 import { notSetUp, notSetUpNotice } from './lib/setup-state.mjs';
 import {
   DISCONNECTED_NOTICE,
@@ -155,6 +155,8 @@ import {
   pulseEnds,
   sessionProcess,
   startedOf,
+  tickDue,
+  tickTimeout,
   watchStep,
 } from './lib/watch.mjs';
 
@@ -386,6 +388,8 @@ async function ensureWatcher(watchFile, job, subagents = null) {
 // tick of the session's process going, of a SessionEnd, or of another watcher
 // taking its place, and takes its watch file with it if the file is still
 // its own.
+// ALYDAS-1029, S8: a ledger tick still running then is let finish first (at
+// most TICK_TIMEOUT_MS), after the watch file has gone.
 //
 // ALYDAS-674, S5. Each pulse names the session's builders once the laptop is
 // told it sends them (P3), each open one with its transcript's last change
@@ -402,8 +406,35 @@ function watchedBuilders(job, subagents) {
   return buildersFor(dirname(job.stateFile), sessionId, told, { subagents, describe: told && sendsPrompt(process.env) }).builders ?? null;
 }
 
+// ALYDAS-1029, S8 (criterion 10). The ledger's tick (lib/watch.mjs tickDue),
+// run in the session's cwd with the watcher's own environment, which is the
+// hook's and so Claude Code's: ALYDASH_RUN_START included. Not awaited by the
+// pulse. Resolves when its process exits, however it went: a pipeline.py
+// without `tick`, no python3, a refused push or a timeout each cost this try
+// and nothing else, and the watcher writes nothing of it anywhere. Its output
+// is not piped (`stdio: 'ignore'`): a child it leaves holding a pipe, such as
+// a hung push, would otherwise keep the tick in flight past its timeout.
+function runTick(cwd) {
+  return new Promise((resolve) => {
+    try {
+      const child = spawn('python3', [PIPELINE_SCRIPT, 'tick'], {
+        cwd,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+        stdio: 'ignore',
+        timeout: tickTimeout(process.env),
+      });
+      child.on('exit', () => resolve());
+      child.on('error', () => resolve());
+    } catch {
+      resolve();
+    }
+  });
+}
+
 async function watch(watchFile, nonce, subagents = null) {
   let lastPulseAt = null;
+  // ALYDAS-1029, S8. The tick in flight, if any.
+  let ticking = null;
   for (;;) {
     const job = readJson(watchFile);
     const state = job ? readJson(job.stateFile) : null;
@@ -418,12 +449,22 @@ async function watch(watchFile, nonce, subagents = null) {
       // ALYDAS-807. And the tool the session is running and since when, once
       // the laptop is told it sends them, read as the builders' told is.
       const told = toldNow(readJson(join(job.dataDir, TOLD_FILE)));
+      // ALYDAS-1029, S8. Started before the pulse is sent and not awaited, so
+      // a slow push never holds up a pulse.
+      if (tickDue({ runStart: process.env.ALYDASH_RUN_START, cwd: job.cwd, running: ticking !== null })) {
+        ticking = runTick(job.cwd).then(() => {
+          ticking = null;
+        });
+      }
       if (pulseEnds(await post(entry.desk, entry.token, pulseBody(state, watchedBuilders(job, subagents), { told })))) break;
       lastPulseAt = Date.now();
     }
     await new Promise((resolve) => setTimeout(resolve, WATCH_TICK_MS));
   }
   if (readJson(watchFile)?.nonce === nonce) rmSync(watchFile, { force: true });
+  // A tick still running is let finish (its timeout still holds), so a commit
+  // or push is never cut off half way by the session going.
+  if (ticking !== null) await ticking;
 }
 
 // Gate 8, D5. The session's environment names where the credential is (a
@@ -961,7 +1002,7 @@ async function hook(env) {
   // costs the session nothing but its Idle.
   if (!state.stopped && !state.capped && state.lastBeatAt !== null) {
     try {
-      await ensureWatcher(watchFile, { dataDir, desk: entry.desk, repo, stateFile }, subagents);
+      await ensureWatcher(watchFile, { dataDir, desk: entry.desk, repo, stateFile, cwd }, subagents);
     } catch (error) {
       say(`could not start the session's watcher: ${error instanceof Error ? error.message : 'unknown error'}`);
     }

@@ -38,6 +38,21 @@ Any NOT CONFIRMED → **stop, escalate, do not proceed.** A wrong premise can
 delete work (a whole slice may dissolve because the bug was already fixed) or
 add the wrong work. Both are decisions for the user.
 
+In a run started from the desk (`ALYDASH_RUN_START` set) nobody is at the
+keyboard to escalate to, so the run neither waits in chat nor closes with
+`--force`, which says a person ruled. It rules itself,
+`phase <slug> 4 done --ruled "<the run's ruling>"`: the ruling is logged as one
+decision in Gate 4 and the gate closes with no amber. Or it holds Gate 4 for a
+person, `hold <slug> 4`, which asks instead of refusing when the verdict is the
+only problem, names the verdict in its question, and whose Approve is the
+logged decision. A decision or an escalation logged by hand does not close the
+gate, and `--ruled` is refused when anything else is missing. Gate 4's
+refusal there names `--ruled` and the hold, never `--force`. While such a run
+is live its ledger reaches origin at every phase event, and through the
+plugin watcher's `tick` between them (asked every minute, it pushes once
+origin's copy of the branch is 8 minutes old), so a gate that
+runs long is never read from git as a dead run.
+
 **Record the result** once the plan carries it: the plain line first, since the
 phase cannot close without one.
 

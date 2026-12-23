@@ -86,8 +86,17 @@ export function repoKey(repo) {
   return String(repo).toLowerCase().replace(/[^a-z0-9._-]+/g, '__');
 }
 
+// ALYDAS-1029, S2 (design D1). The model a Sandboxed session runs on when
+// neither its start nor the machine's state file names one.
+export const DEFAULT_MODEL = 'claude-opus-5-5';
+
+// A model as given, trimmed, or null for none.
+export const modelOr = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
+
 // A start the desk handed over, as the worker takes it, or null for one it
-// cannot run: an id it would never hand out, or no prompt.
+// cannot run: an id it would never hand out, or no prompt. `model` is the
+// one the start names, or null: the laptop launches with none, and a machine
+// falls back (lib/sandbox.mjs machineModel).
 export function startOf(json) {
   const start = json?.start;
   if (start === null || typeof start !== 'object') return null;
@@ -95,7 +104,7 @@ export function startOf(json) {
   if (typeof start.prompt !== 'string' || start.prompt.trim() === '') return null;
   const key = typeof start.subject?.key === 'string' ? start.subject.key : '';
   const budget = typeof start.budgetUsd === 'number' && Number.isFinite(start.budgetUsd) && start.budgetUsd > 0 ? start.budgetUsd : null;
-  return { id: start.id, kind: start.kind === 'resume' ? 'resume' : 'start', prompt: start.prompt, item: key, budgetUsd: budget };
+  return { id: start.id, kind: start.kind === 'resume' ? 'resume' : 'start', prompt: start.prompt, item: key, budgetUsd: budget, model: modelOr(start.model) };
 }
 
 // Where a start's worktree goes: beside the repository, never inside it (a
@@ -108,9 +117,13 @@ export function worktreePath(root, startId) {
 
 // Claude Code's arguments for a start: one prompt, non-interactive, in auto
 // permission mode as ruled (Ask ddad76ac), as the session this worker named.
-export function claudeArgs(prompt, sessionId) {
-  return ['-p', prompt, '--permission-mode', 'auto', '--session-id', sessionId];
+// ALYDAS-1029: on `model` when one is given (a machine always gives one), put
+// before the session's flag; the laptop gives none and keeps its own model.
+export function claudeArgs(prompt, sessionId, model = null) {
+  return ['-p', prompt, '--permission-mode', 'auto', ...modelArgs(model), '--session-id', sessionId];
 }
+
+const modelArgs = (model) => (modelOr(model) === null ? [] : ['--model', modelOr(model)]);
 
 // ALYDAS-711 (design D4). The names of the worker's own environment a session
 // is given, when the worker has them. SSH_AUTH_SOCK is a capability, not a
@@ -266,9 +279,10 @@ export function claimEnds(reply) {
 export const PIPELINE_SCRIPT = fileURLToPath(new URL('../../skills/feature-pipeline/scripts/pipeline.py', import.meta.url));
 
 // Claude Code's arguments for the session resumed after a hold: the answer
-// as its one prompt, in the same permission mode, as the same session.
-export function resumeArgs(prompt, sessionId) {
-  return ['-p', prompt, '--permission-mode', 'auto', '--resume', sessionId];
+// as its one prompt, in the same permission mode, as the same session, on
+// `model` when one is given (as claudeArgs).
+export function resumeArgs(prompt, sessionId, model = null) {
+  return ['-p', prompt, '--permission-mode', 'auto', ...modelArgs(model), '--resume', sessionId];
 }
 
 // The phase a run's ledger says waits on a hold, as the pipeline's own

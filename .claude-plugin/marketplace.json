@@ -3,7 +3,7 @@
   "owner": {
     "name": "Sachit Malhotra"
   },
-  "description": "The alydash plugin for Claude Code, from the alydash repository.",
+  "description": "The alydash plugin for Claude Code, published from the alydash repository.",
   "plugins": [
     {
       "name": "alydash",
