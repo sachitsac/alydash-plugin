@@ -134,7 +134,11 @@ into every other subagent's prompt too), and `tdd.md`'s task
 report shape. Every prompt also carries, under a heading `What done looks
 like`, the criteria its slice closes, word for word from the item, so the
 builder has them while building and not only the reviewer afterwards. One slice per implementer, disjoint files, red pasted before
-green, a control broken and seen red. Reports go to
+green, a control broken and seen red. Look in the project's package scripts
+or its own notes for a command that runs only the tests a change can affect
+(alydash's is `pnpm test:changed`). When there is one, every builder's brief
+names it as what to run while working; it narrows what a builder runs and
+nothing else. Reports go to
 `measurements/<date>-<slug>-S<n>-report.md`; the check for closing Phase 5
 looks for a fenced failing block in each. Run the **full** suite before
 calling a wave green; scoped suites have hidden repo-wide guards. The
@@ -232,7 +236,9 @@ not asked for. Once the waves are merged into the run's branch, run
 the resume doc. A merge to the default branch is often a deploy, and here a
 migration too: never merge unattended, leave the pull request open, and when
 several are open write the order to land them in. Pushes cost the person CI
-minutes: prove the branch locally, then push once, and land a verified stack
+minutes: prove the branch locally, with the full unit suite once on the merged
+tree before the pull request opens (a command that runs only the affected
+tests does not stand in for it), then push once, and land a verified stack
 as its top pull request. Write `handoffs/<date>-<slug>-resume.md`: what shipped, what
 was deferred, what must happen outside the merge, what bit this run,
 artifacts by path. If the repo ships through pull requests, draft the PR

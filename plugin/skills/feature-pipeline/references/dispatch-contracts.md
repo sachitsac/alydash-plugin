@@ -28,6 +28,13 @@ where their heading says.
 > executing something — a test, a probe, a query, ten runs of a suspected flake —
 > execute it and paste the output.
 >
+> **While you work, use the project's command that runs only the tests a change
+> can affect, when it has one.** Your brief names it. Do not run the whole
+> suite: the lead runs it on the merged tree. When the command runs
+> everything, because your change touches something every test shares, that is
+> its answer and not a fault. With no such command, run the tests of the files
+> you change.
+>
 > A justified deviation from the brief is welcome; a silent one is not. Declare
 > it and say why.
 >

@@ -215,6 +215,30 @@ class TestDocsMatchTheParser(unittest.TestCase):
                                 f"no doc names `set <slug> {sorted(group)[0]} ...`")
 
 
+class TestDocsTeachTheFastTestCommand(unittest.TestCase):
+    """ALYDAS-1057. Builders use the project's command for the tests a change
+    can affect while they work, and the whole suite still runs once on the
+    merged tree before a pull request opens."""
+
+    def flat(self, *parts):
+        return " ".join(re.sub(r"(?m)^>", "", read(*parts)).split())
+
+    def test_the_implementer_contract_says_which_tests_to_run_while_working(self):
+        contract = self.flat("references", "dispatch-contracts.md").split("## Implementer contract", 1)[1].split("## Reviewer contract", 1)[0]
+        self.assertIn("runs only the tests a change can affect", contract)
+        self.assertIn("Your brief names it", contract)
+        self.assertIn("Do not run the whole suite", contract)
+
+    def test_dispatch_puts_the_command_in_the_brief_and_keeps_the_whole_run(self):
+        five = self.flat("references", "phases.md").split("## §5 Dispatch", 1)[1].split("## §6", 1)[0]
+        self.assertIn("runs only the tests a change can affect", five)
+        self.assertIn("Run the **full** suite before calling a wave green", five)
+
+    def test_finish_runs_the_whole_suite_once_on_the_merged_tree(self):
+        nine = self.flat("references", "phases.md").split("## §9 Finish", 1)[1]
+        self.assertIn("the full unit suite once on the merged tree before the pull request opens", nine)
+
+
 class TestDocsTeachTheUiGate(unittest.TestCase):
     """ALYDAS-223, S6. The UI gate is named where the phases are named, and
     `references/ui-gate.md` describes the report `check_report` reads. The
