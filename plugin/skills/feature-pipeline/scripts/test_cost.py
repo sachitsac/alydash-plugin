@@ -837,11 +837,11 @@ CURRENT_MODELS = ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "c
                   "claude-opus-5", "claude-sonnet-5"]
 
 
-def advised(model, use, advisor, advisor_use, mid):
+def advised(model, use, advisor, advisor_use, mid, at=AT):
     """A main-session message whose usage carries an advisor call, as Claude
     Code writes one: the advisor's tokens and model only in `iterations`."""
     line = message(model, dict(use, iterations=[dict(use, type="message"),
-                                                dict(advisor_use, type="advisor_message", model=advisor)]), mid)
+                                                dict(advisor_use, type="advisor_message", model=advisor)]), mid, at)
     return line
 
 
@@ -941,6 +941,159 @@ class ModelCase(CostFixtures):
         self.assertIsNone(pipeline.wrong_model_sentence("claude-opus-5-5", "claude-opus-5-5[1m]"))
         self.assertIsNone(pipeline.wrong_model_sentence(None, "claude-sonnet-5-5"))
         self.assertIsNone(pipeline.wrong_model_sentence("claude-opus-5-5", None))
+
+
+def calibrated(model, cost_usd):
+    """A cost-state entry: `cost_usd` for 1,000,000 weighted tokens (all input)."""
+    return {model: {"inputTokens": 1_000_000, "outputTokens": 0, "cacheReadInputTokens": 0,
+                    "cacheCreationInputTokens": 0, "costUSD": cost_usd}}
+
+
+class AdvisorCostCase(CostFixtures):
+    """ALYDAS-1062. Claude Code writes an advisor call only as an `iterations`
+    entry of type `advisor_message`, and the message's top-level usage leaves
+    its tokens out, so a phase's cost counts each such entry itself, priced at
+    the advisor's own model. List prices: opus 5.5 is 4 in and 20 out, fable 5.2
+    8 in and 40 out, sonnet 5.5 10 out, per million tokens."""
+
+    def test_a_main_session_advisor_call_is_priced_at_the_advisor_s_model(self):
+        self.write_transcript([
+            advised("claude-opus-5-5", usage(output=100_000), "claude-fable-5-2",
+                    usage(input=500_000, output=50_000), "m1"),
+        ])
+        # Carrier: 0.1 * 20 = 2.00. Advisor at fable: 0.5 * 8 + 0.05 * 40 = 6.00.
+        # At opus it would be 3.00 (5.00 in all); every iteration summed, 10.00.
+        run = self.usage_of_one_phase()
+        for where, t in (("run", run["telemetry"]), ("phase", run["phases"][0]["telemetry"])):
+            with self.subTest(where):
+                self.assertTrue(t["cost_known"], t.get("cost_note"))
+                self.assertAlmostEqual(t["cost_usd"], 8.00, places=2)
+
+    def test_a_subagent_s_advisor_call_is_in_its_phase_and_its_row(self):
+        self.write_transcript([message("claude-opus-5-5", usage(output=10_000), "main-1")])
+        self.write_subagent("a1", [
+            advised("claude-sonnet-5-5", usage(output=100_000), "claude-fable-5-2",
+                    usage(input=250_000, output=25_000), "s1"),
+        ])
+        # main 0.20. Subagent: carrier 0.1 * 10 = 1.00, advisor 0.25 * 8 + 0.025 * 40 = 3.00.
+        run = self.usage_of_one_phase()
+        t = run["phases"][0]["telemetry"]
+        self.assertTrue(t["cost_known"], run["telemetry"].get("cost_note"))
+        self.assertAlmostEqual(t["cost_usd"], 4.20, places=2)
+        self.assertAlmostEqual(run["telemetry"]["cost_usd"], 4.20, places=2)
+        [row] = t["agent_list"]
+        self.assertAlmostEqual(row["cost_usd"], 4.00, places=2)
+
+    def test_every_advisor_call_in_one_message_is_counted(self):
+        use = usage(output=50_000)
+        line = message("claude-opus-5-5", dict(use, iterations=[
+            dict(use, type="message"),
+            dict(usage(input=500_000), type="advisor_message", model="claude-fable-5-2"),
+            dict(usage(), type="message"),
+            dict(usage(output=100_000), type="advisor_message", model="claude-opus-5-5"),
+        ]), "m1")
+        self.write_transcript([line])
+        # Carrier 0.05 * 20 = 1.00; fable 0.5 * 8 = 4.00; opus 0.1 * 20 = 2.00.
+        self.assertAlmostEqual(self.usage_of_one_phase()["phases"][0]["telemetry"]["cost_usd"], 7.00, places=2)
+
+    def test_an_advisor_call_counts_only_in_the_phase_that_holds_its_message(self):
+        """And a phase with no advisor call costs what it did before, with or
+        without an `iterations` list that names no advisor."""
+        plain = usage(output=100_000)
+        self.write_transcript([
+            message("claude-opus-5-5", dict(plain, iterations=[dict(plain, type="message")]), "m1",
+                    at="2026-01-01T00:10:00.000Z"),
+            advised("claude-opus-5-5", usage(output=100_000), "claude-fable-5-2",
+                    usage(input=500_000, output=50_000), "m2", at="2026-01-01T00:40:00.000Z"),
+        ])
+        run = {"phases": [{"n": 0, "name": "Frame"}, {"n": 1, "name": "Brainstorm"}]}
+        events = [{"ts": PHASE_START, "session": SESSION, "phase": 0, "event": "start"},
+                  {"ts": "2026-01-01T00:30:00.000Z", "session": SESSION, "phase": 0, "event": "done"},
+                  {"ts": "2026-01-01T00:30:00.000Z", "session": SESSION, "phase": 1, "event": "start"},
+                  {"ts": PHASE_END, "session": SESSION, "phase": 1, "event": "done"}]
+        pipeline.compute_usage(run, events, {})
+        # Phase 0: 0.1 * 20 = 2.00, the price of its message alone. Phase 1: 2.00 + 6.00.
+        self.assertAlmostEqual(run["phases"][0]["telemetry"]["cost_usd"],
+                               round(pipeline.price_message("claude-opus-5-5", plain), 2))
+        self.assertAlmostEqual(run["phases"][0]["telemetry"]["cost_usd"], 2.00, places=2)
+        self.assertAlmostEqual(run["phases"][1]["telemetry"]["cost_usd"], 8.00, places=2)
+        self.assertAlmostEqual(run["telemetry"]["cost_usd"], 10.00, places=2)
+
+    def test_an_advisor_call_takes_its_own_model_s_calibrated_rate(self):
+        line = advised("claude-opus-5-5", usage(output=100_000), "claude-fable-5-2",
+                       usage(input=500_000, output=50_000), "m1")
+        # Opus $10 and fable $20 per 1,000,000 weighted. Carrier: 500,000 weighted
+        # = 5.00. Advisor: 500,000 + 5 * 50,000 = 750,000 weighted = 15.00 (at
+        # fable's list 6.00, at opus's rate 7.50).
+        self.write_transcript([line, cost_state(dict(calibrated("claude-opus-5-5", 10.0),
+                                                     **calibrated("claude-fable-5-2[1m]", 20.0)))])
+        self.assertAlmostEqual(self.usage_of_one_phase()["phases"][0]["telemetry"]["cost_usd"], 20.00, places=2)
+        # With no rate for fable, the advisor is priced at fable's list: 5.00 + 6.00.
+        self.write_transcript([line, cost_state(calibrated("claude-opus-5-5", 10.0))])
+        self.assertAlmostEqual(self.usage_of_one_phase()["phases"][0]["telemetry"]["cost_usd"], 11.00, places=2)
+
+    def assert_unknown(self, run, named):
+        for where, t in (("run", run["telemetry"]), ("phase", run["phases"][0]["telemetry"])):
+            with self.subTest(where):
+                self.assertFalse(t["cost_known"])
+                self.assertIsNone(t["cost_usd"])
+        self.assertIn(named, run["telemetry"]["cost_note"])
+        self.assertEqual(pipeline.beat_totals(run)[1], None)
+
+    def test_an_unpriced_advisor_model_makes_the_cost_unknown(self):
+        self.write_transcript([advised("claude-opus-5-5", usage(output=100_000), "claude-mystery-9",
+                                       usage(input=1_000), "m1")])
+        self.assert_unknown(self.usage_of_one_phase(), "claude-mystery-9")
+
+    def test_an_unpriced_advisor_model_in_a_subagent_makes_the_cost_unknown(self):
+        self.write_transcript([message("claude-opus-5-5", usage(output=10_000), "main-1")])
+        self.write_subagent("a1", [advised("claude-sonnet-5-5", usage(output=100), "claude-mystery-9",
+                                           usage(input=1_000), "s1")])
+        run = self.usage_of_one_phase()
+        self.assert_unknown(run, "claude-mystery-9")
+        [row] = run["telemetry"]["agent_rows"]
+        self.assertIsNone(row["cost_usd"])
+
+    def test_an_advisor_call_that_names_no_model_makes_the_cost_unknown(self):
+        use = usage(output=100_000)
+        self.write_transcript([message("claude-opus-5-5", dict(use, iterations=[
+            dict(use, type="message"), dict(usage(input=1_000), type="advisor_message")]), "m1")])
+        self.assert_unknown(self.usage_of_one_phase(), "an unnamed model")
+
+    def test_an_advisor_call_takes_the_desk_s_price_for_its_model(self):
+        """ALYDAS-1077, Gate 8: an advisor on a model only the desk prices is
+        priced by the desk, as a message on it would be (S13). Carrier at list,
+        0.1 * 20 = 2.00; advisor at the desk's figures for claude-mystery-9, 1.50."""
+        self.write_transcript([advised("claude-opus-5-5", usage(output=100_000), "claude-mystery-9",
+                                       usage(input=1_000, output=100_000), "m1")])
+        t = self.usage_of_one_phase(desk={})["telemetry"]
+        self.assertFalse(t["cost_known"])
+        t = self.usage_of_one_phase(desk={"claude-mystery-9": tuple(DESK_MYSTERY)})["telemetry"]
+        self.assertTrue(t["cost_known"], t.get("cost_note"))
+        self.assertAlmostEqual(t["cost_usd"], 3.50, places=2)
+
+    def test_a_phase_with_no_advisor_call_costs_its_messages_alone(self):
+        """ALYDAS-1077, criterion 2: in the main session and in a subagent, a
+        message with no `iterations` and one whose iterations name no advisor
+        each cost what `price_message` gives for its top-level usage."""
+        bare, listed = usage(input=200_000, output=30_000), usage(output=70_000)
+        self.write_transcript([
+            message("claude-opus-5-5", bare, "m1"),
+            message("claude-opus-5-5", dict(listed, iterations=[dict(listed, type="message")]), "m2"),
+        ])
+        self.write_subagent("a1", [
+            message("claude-sonnet-5-5", bare, "s1"),
+            message("claude-sonnet-5-5", dict(listed, iterations=[dict(listed, type="message")]), "s2"),
+        ])
+        expected = sum(pipeline.price_message(m, u) for m in ("claude-opus-5-5", "claude-sonnet-5-5")
+                       for u in (bare, listed))
+        run = self.usage_of_one_phase()
+        t = run["phases"][0]["telemetry"]
+        self.assertTrue(t["cost_known"], run["telemetry"].get("cost_note"))
+        self.assertAlmostEqual(t["cost_usd"], round(expected, 2), places=2)
+        [row] = t["agent_list"]
+        self.assertAlmostEqual(row["cost_usd"], round(sum(pipeline.price_message("claude-sonnet-5-5", u)
+                                                          for u in (bare, listed)), 2), places=2)
 
 
 if __name__ == "__main__":

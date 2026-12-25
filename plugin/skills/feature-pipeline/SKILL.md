@@ -101,6 +101,7 @@ python3 "$PIPE" note  <slug> <n> --render elsewhere --render-differs "<what diff
 python3 "$PIPE" reply <slug> <message-id> "<your answer>"   # answer a message from the desk; filed under it on the run's page
 python3 "$PIPE" propose <slug> --plan <file.json>   # a proposal with its screenshots, read from disk with the run's desk credential; prints each image id and the Ask id
 python3 "$PIPE" proposal <slug> <ask-id>   # that proposal read back (read_proposal reads only its own token's): state, lines, images
+python3 "$PIPE" item  <slug> [--item KEY] --write   # the run's item read with its own credential, no MCP server: criteria (id, ordinal, met, text), then the description; --write keeps them in specs/<date>-<slug>-item.md; exit 4 no desk, 2 refused
 ```
 
 Frame also writes `note <slug> 0 --backstory --fixed-means --wont-change`.
@@ -369,6 +370,13 @@ keys. With none connected, say so once and carry on in chat. A desk tool the
 run expects that is missing from the session means the session's tool list is
 stale, not that the desk lacks it: ask the person to reconnect with `/mcp`
 and retry, and never conclude the tool does not exist.
+`python3 "$PIPE" item <slug> --write` is the same read as `read_item` with the
+run's own credential and no MCP server: the item's criteria with their row ids
+and ordinals, then its description, Context included, kept in
+`specs/<date>-<slug>-item.md`. Use it on a machine, or wherever the desk tools
+are not connected; a session with the tools may use either. When the read is
+refused or the desk cannot be reached, the file says the item could not be read
+and why, and the goal doc takes the criteria and Context from the desk by hand.
 
 - **A ruling is an Ask.** Any stop that waits on the person, such as a claim
   Gate 4 could not confirm, a finding that blocks, or a question of scope, is
@@ -410,8 +418,10 @@ and retry, and never conclude the tool does not exist.
   one, or no run when the credential's desk has no runs. For a run that has
   not reported to the desk, put `"run": null` in the plan. Read it back with `proposal <slug> <ask-id>`, not `read_proposal`,
   which reads only the proposals its own token raised. If the command says
-  the credential lacks Propose items, ask the person to run
-  `/alydash:connect` again. `upload_proposal_image` is for an image of a few
+  the credential lacks, or may lack, Propose items, it has already put that on the run's
+  page, naming `propose:Proposal`, and the plan file stays where it is:
+  commit it, and on a laptop ask the person to run `/alydash:connect` again
+  (a run started from the desk has nothing to reconnect). `upload_proposal_image` is for an image of a few
   KB only, since its bytes pass through the tool call; its id then goes in
   `prototype: { link, images: [{ image: <id>, caption }] }` to
   `propose_items` or `propose_criteria`. The link is the run's page on the

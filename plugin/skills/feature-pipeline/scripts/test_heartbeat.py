@@ -7737,12 +7737,12 @@ class HoldPathShapesCase(HoldHelpers, ScratchRunCase):
         self.assertEqual(len(set(listed)), len(listed), f"a folder was listed twice: {calls}")
 
 
-# ALYDAS-212, S5 (E2). The desk's run file rule and the gateway's contents URL,
+# ALYDAS-212, S5 (E2). The desk's run file rule and the GitHub block's contents URL,
 # read for the table below. The rule is run, not copied: `node` imports
 # merge-notes.ts (a file with no imports) with its types stripped. The URL is
-# copied, and `read_desk_content_encoding` pins the copy to github.ts.
+# copied, and `read_desk_content_encoding` pins the copy to adapters.ts.
 DESK_RUN_FILE_RULE = os.path.join("packages", "modules", "work", "src", "merge-notes.ts")
-DESK_GITHUB = os.path.join("packages", "gateway", "src", "github.ts")
+DESK_GITHUB = os.path.join("packages", "modules", "github", "src", "provider", "adapters.ts")
 CONTENTS_PREFIX = "/repos/o/r/contents/"
 
 # Per path: the desk's `runFilePathProblem`, and when it passes, the path GitHub

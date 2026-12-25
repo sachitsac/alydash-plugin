@@ -1659,5 +1659,22 @@ class TestEveryHelperAsksTheAdvisorOnce(unittest.TestCase):
                 self.assertNotRegex(text, r"(?i)advisor")
 
 
+class TestTheDocsSayWhatTheItemFileHolds(unittest.TestCase):
+    def test_the_item_file_is_in_board_md_and_its_refusal_is_said_where_item_write_is(self):
+        """ALYDAS-1080, Gate 8. board.md's Phase 0 check names the item file
+        and its command table lists `item`; phases.md §0 and SKILL.md say
+        what the file holds when the read was refused."""
+        board = read("references", "board.md")
+        row = re.search(r"^\| 0 \|(.*)$", board, re.M)
+        self.assertIsNotNone(row, "board.md's checks table has no row for Phase 0")
+        self.assertIn("item file", row.group(1))
+        self.assertIn(f"`item <slug> --write`", row.group(1))
+        self.assertRegex(board, r"(?m)^\| `item <slug> \[--item KEY\] \[--write\]` \|")
+        zero = " ".join(read("references", "phases.md").split("## §0", 1)[1].split("## §1", 1)[0].split())
+        skill = " ".join(read("SKILL.md").split())
+        for name, text in (("phases.md §0", zero), ("SKILL.md", skill)):
+            self.assertRegex(text, r"item <slug> --write`.{0,900}could not be read.{0,300}by hand",
+                             f"{name} does not say what the item file holds when the read was refused")
+
 if __name__ == "__main__":
     unittest.main()

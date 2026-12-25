@@ -465,6 +465,14 @@ class CredentialsCase(unittest.TestCase):
                 return True  # and the string it is declared as
             if any(isinstance(n, ast.FormattedValue) for n in above(node)):
                 return True  # named in a message
+            # ALYDAS-1080, S3. The names gh is handed as they are set, which a
+            # sandbox machine's gh shim reads (`pull_request_body`): declared
+            # once, by that name, at module level; this tuple reads nothing.
+            holder = parents.get(parent)
+            if (isinstance(parent, ast.Tuple) and isinstance(holder, ast.Assign) and enclosing(node) == "<module>"
+                    and [getattr(t, "id", None) for t in holder.targets] == ["GH_DESK_NAMES"]
+                    and getattr(node, "id", None) != "TOKEN_VARIABLE"):
+                return True  # never the token's name: gh is not handed the token (ALYDAS-1080, Gate 6)
             return isinstance(parent, ast.Dict) and node in parent.keys  # written for the poster, not read
 
         stray, inside = [], 0
@@ -491,7 +499,8 @@ class CredentialsCase(unittest.TestCase):
         all six. A read has to name the variable however it reaches the
         environment, so this looks for the name: outside desk_credentials the
         three variables are named only where they are declared, in a message,
-        or as a key of the environment handed to the poster, and
+        as a key of the environment handed to the poster, or in
+        `GH_DESK_NAMES`, the names gh is handed as they are set (ALYDAS-1080), and
         `stored_credential` is not called at all.
 
         What this does not see: a name built from pieces ("ALYDASH_" + "URL"),
@@ -528,6 +537,24 @@ class CredentialsCase(unittest.TestCase):
                 for where, _ in before:  # none as the file stands
                     found.remove(where)
                 self.assertEqual(found, ["cmd_wait"], stray)
+        # ALYDAS-1080, S3: only gh's own tuple of names is let through, not a
+        # tuple of them under any other name.
+        with self.subTest("a module-level tuple of the names"):
+            stray, _ = self.stray_mentions(source.replace(anchor, f"OTHER = (URL_VARIABLE, TOKEN_VARIABLE)\n{anchor}"))
+            found = [where for where, _ in stray]
+            for where, _ in before:
+                found.remove(where)
+            self.assertEqual(found, ["<module>", "<module>"], stray)
+        # ALYDAS-1080, Gate 6: the token's name in gh's own tuple is caught too;
+        # before this, only test_ready's behaviour case went red for it.
+        with self.subTest("the token's name in GH_DESK_NAMES"):
+            stray, _ = self.stray_mentions(source.replace(
+                "GH_DESK_NAMES = (URL_VARIABLE, RUN_START_VARIABLE, CREDENTIALS_VARIABLE)",
+                "GH_DESK_NAMES = (URL_VARIABLE, RUN_START_VARIABLE, CREDENTIALS_VARIABLE, TOKEN_VARIABLE)"))
+            found = [where for where, _ in stray]
+            for where, _ in before:
+                found.remove(where)
+            self.assertEqual(found, ["<module>"], stray)
 
     def test_desk_credentials_holds_the_two_lines_that_read_the_url_and_the_token_off_os_environ(self):
         """A line grep, and no more than that: the file has two lines that read

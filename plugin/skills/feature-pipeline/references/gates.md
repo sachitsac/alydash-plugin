@@ -270,6 +270,14 @@ actually showed:
 }
 ```
 
+A line may name its criterion by `"ordinal": N`, the number `item <slug>`
+prints, in place of `"id"`: `evidence` reads the item's criteria with the
+run's credential and hands the poster a copy with each ordinal turned into the
+row id (and the desk's text where the line gives none), leaving your plan as
+written. A line with an `id` is handed over as it is. An ordinal the item does
+not have is refused by number before anything posts, and a token without
+`read:WorkItem` gets a could-not-post line saying so.
+
 `shown` is required and never defaulted. A criterion this gate could not
 demonstrate is `false` with a reason, and that reason is what the person reads —
 it is not a failure, it is the half of the work that needs a human.

@@ -34,13 +34,24 @@ Batch: play the output file. CLI: run it and time it. Backend: trigger it
 and query the state.
 
 When the run has a work item, read its acceptance criteria first
-(`read_item`): they are what done looks like, written by or agreed with the
+(`python3 "$PIPE" item <slug> --write`, which reads them and the item's
+description with the run's own credential, no MCP server needed, and writes
+`specs/<date>-<slug>-item.md`; `read_item` is the same read for a session
+with the desk tools): they are what done looks like, written by or agreed with the
 person, and the run is finished when each is met and shown. Copy them into the
 goal doc word for word, and make each one an evidence item or part of one. A
 criterion this run will not meet is named there with the reason, never
 dropped. An item with no criteria, or criteria too loose to check, gets them
 proposed (`propose_criteria`) before the design starts, so the run and the
-person agree on done before anything is built.
+person agree on done before anything is built. Read the description too,
+its Context above all: the rulings already made there (a framework chosen, a
+door ruled out) bind the run, so quote the lines that rule something in the
+goal doc. On a run with a desk credential and an item, `phase <slug> 0 done`
+refuses until the item file exists. When the desk refuses the criteria read
+or cannot be reached, `item <slug> --write` exits 2 and the file it writes
+says the item could not be read and why (for a 403, the token may lack
+`read:WorkItem`), with an escalated line on the run's page; Phase 0 then
+closes, and the goal doc takes the criteria and Context from the desk by hand.
 
 Then ask of the set, not of each line: **if every one were ticked, would the
 person say it is done?** Criteria are often true and still short of done. A
@@ -258,7 +269,10 @@ for every key on the Ships line. It also reads the pull request's description
 (`gh pr view N`), so a before-merging step written there and not yet answered
 on the desk counts, read by the desk or not. It is ready only on exit 0; exit 3
 lists the before-merging steps still open, and exit 4 means the desk or the
-description could not be read. When the run had a prototype, its follow-up
+description could not be read. Commit the follow-up plan file before running `propose`, so a
+proposal the desk refuses (a token without `propose:Proposal`, which
+`propose` names on the run's page) leaves the plan on the branch and not only
+in the working tree. When the run had a prototype, its follow-up
 proposal carries it: the screenshots and the link to the run's desk page (or
 the prototype's artifact), as `prototype`, sent with
 `python3 "$PIPE" propose <slug> --plan <file.json>`, which reads each image

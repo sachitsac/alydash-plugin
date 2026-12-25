@@ -30,8 +30,8 @@ import unittest
 import urllib.parse
 import zlib
 
-from test_heartbeat import (PIPELINE, PROXY_VARIABLES, RUN_VARIABLES, TOKEN_VARIABLE, URL_VARIABLE,
-                            WORK_ITEM_VARIABLE, Listener)
+from test_heartbeat import (PIPELINE, PROXY_VARIABLES, RUN_START_VARIABLE, RUN_VARIABLES, TOKEN_VARIABLE,
+                            URL_VARIABLE, WORK_ITEM_VARIABLE, Listener)
 
 CREDENTIALS_VARIABLE = "ALYDASH_CREDENTIALS"
 SECRET = "pr0p0se-s3cr3t-never-printed"
@@ -40,6 +40,7 @@ ORIGIN = "https://github.com/example-owner/example-repo.git"
 REPO = "example-owner/example-repo"
 IMAGES = "/api/work/proposal-images"
 PROPOSALS = "/api/work/proposals"
+HEARTBEAT = "/api/sessions/heartbeat"
 PROPOSE_SCOPE = "propose:Proposal"
 WALL = 2_000_000  # the desk's ATTACHMENT_MAX_BYTES (packages/modules/work/src/attachments.ts)
 
@@ -184,7 +185,10 @@ class ProposeCase(unittest.TestCase):
 
     def refused(self, out, desk, *words):
         self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
-        self.assertEqual(desk.requests, [], "something was sent before every check passed")
+        # ALYDAS-1080, S3: a token refused for its scope beats that line to
+        # the run's page, so the check is that no image or proposal went.
+        self.assertEqual([r for r in desk.requests if r["path"] != HEARTBEAT], [],
+                         "something was sent before every check passed")
         for word in words:
             self.assertIn(word, out.stderr)
 
@@ -461,7 +465,8 @@ class ProposeCase(unittest.TestCase):
         with self.desk(upload=(403, {"error": sentence})) as desk:
             out = self.propose(self.plan(self.two()), self.exported(desk))
         self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
-        self.assertEqual([r["path"] for r in desk.requests], [IMAGES], "a proposal was sent after a refused upload")
+        self.assertEqual([r["path"] for r in desk.requests if r["path"] != HEARTBEAT], [IMAGES],
+                         "a proposal was sent after a refused upload")
         self.assertIn(sentence, out.stderr)
         self.assertIn(self.wide, out.stderr)
         self.assertIn("Propose items", out.stderr)
@@ -552,8 +557,15 @@ class ProposeCase(unittest.TestCase):
         with self.desk(upload=(403, {"error": f"bad bearer {repr(token)[1:-1]}"})) as desk:
             out = self.propose(self.plan(self.two()), {URL_VARIABLE: desk.url, TOKEN_VARIABLE: token})
         self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
-        self.assertEqual([r["headers"].get("authorization") for r in desk.requests], ["bearer " + token])
+        self.assertEqual([r["headers"].get("authorization") for r in desk.requests if r["path"] != HEARTBEAT],
+                         ["bearer " + token])
         self.assertIn("bad bearer <token>", out.stderr)
+        # ALYDAS-1080, S3: the 403 is put on the run's page too, redacted there as well.
+        with open(self.events_file()) as handle:
+            page = handle.read()
+        self.assertIn("bad bearer <token>", page)
+        for start in range(len(token) - 15):
+            self.assertNotIn(token[start:start + 16], page)
 
     def test_a_refused_proposal_says_the_desks_sentence(self):
         sentence = "That run has not reported here, so a proposal cannot be raised in it."
@@ -730,6 +742,107 @@ class ProposeCase(unittest.TestCase):
         self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
         self.assertIn("Something else clashed.", out.stderr)
         self.assertNotIn("already raised", out.stderr)
+
+    # ---------- ALYDAS-1080, S3: a token without the scope says so on the run's page ----------
+
+    def escalated(self):
+        found = [n for n in os.listdir(os.path.join(self.root, "boards")) if n.endswith(f"-{SLUG}.events.jsonl")][0]
+        with open(os.path.join(self.root, "boards", found)) as handle:
+            return [e for e in (json.loads(line) for line in handle if line.strip()) if e.get("event") == "escalated"]
+
+    def beats(self, desk):
+        return [r for r in desk.requests if r["path"] == HEARTBEAT]
+
+    def scope_refused(self, out, desk, on_a_machine):
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        lines = self.escalated()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn(PROPOSE_SCOPE, lines[0]["note"])
+        self.assertIn("plan.json", lines[0]["note"], "the line says where the plan file was left")
+        self.assertIn(PROPOSE_SCOPE, out.stderr)
+        for said in (lines[0]["note"], out.stderr):
+            if on_a_machine:
+                self.assertNotIn("/alydash:connect", said)
+            else:
+                self.assertIn("/alydash:connect again", said)
+        self.assertTrue(os.path.isfile(os.path.join(self.plans, "plan.json")), "the plan file was not left in place")
+        self.assertTrue(self.beats(desk), "the line was not beaten to the run's page")
+
+    def test_a_stored_entry_without_the_scope_logs_it_on_the_runs_page(self):
+        for machine in (False, True):
+            with self.subTest(on_a_machine=machine):
+                with self.desk() as desk:
+                    desk.answer("POST", HEARTBEAT, 200, {"session": {"id": "s1"}})
+                    self.write_store(entry(desk.url, scopes=["heartbeat:AgentSession", "raise:Ask", "read:WorkItem"]))
+                    env = {CREDENTIALS_VARIABLE: self.store}
+                    if machine:
+                        env[RUN_START_VARIABLE] = "start_1"
+                    out = self.propose(self.plan(self.two()), env)
+                    self.scope_refused(out, desk, machine)
+                    self.assertIn("lacks Propose items", self.escalated()[0]["note"])
+                    self.assertEqual([r for r in desk.requests if r["path"] != HEARTBEAT], [],
+                                     "an image or the proposal went up after the local refusal")
+                os.remove(self.events_file())
+
+    def test_a_desk_that_answers_403_logs_the_scope_on_the_runs_page(self):
+        """On a machine the stored entry lists the mirror's scopes, not what
+        the desk minted, so the desk's 403 is the refusal that comes."""
+        for where in ("upload", "proposal"):
+            for machine in (False, True):
+                with self.subTest(refused_at=where, on_a_machine=machine):
+                    refusal = (403, {"error": "This token may not propose items."})
+                    with self.desk(**{where: refusal}) as desk:
+                        desk.answer("POST", HEARTBEAT, 200, {"session": {"id": "s1"}})
+                        env = self.exported(desk)
+                        if machine:
+                            env[RUN_START_VARIABLE] = "start_1"
+                        out = self.propose(self.plan(self.two()), env)
+                        self.scope_refused(out, desk, machine)
+                        note = self.escalated()[0]["note"]
+                        sentence = "This token may not propose items."
+                        self.assertIn(sentence, note)
+                        self.assertIn(f"the desk refused it, and the token may lack Propose items ({PROPOSE_SCOPE})",
+                                      note)
+                        self.assertNotIn("lacks", note, "a desk's 403 is not always a missing scope")
+                        self.assertLess(note.index("plan.json"), note.index(sentence))
+                        self.assertEqual(out.stderr.count(sentence), 1, out.stderr)
+                        sent = [r["path"] for r in desk.requests if r["path"] != HEARTBEAT]
+                        self.assertEqual(sent, [IMAGES] if where == "upload" else [IMAGES, IMAGES, PROPOSALS])
+                    os.remove(self.events_file())
+
+    def test_a_long_403_sentence_does_not_cut_the_plan_file_from_the_line(self):
+        """Gate 8. The desk's sentence comes after the plan file and the
+        connect hint, so the 600-character cut takes the sentence's tail."""
+        sentence = "Work is switched off for alydash, so it takes no proposals. " + "x" * 700
+        with self.desk(upload=(403, {"error": sentence})) as desk:
+            desk.answer("POST", HEARTBEAT, 200, {"session": {"id": "s1"}})
+            out = self.propose(self.plan(self.two()), self.exported(desk))
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        note = self.escalated()[0]["note"]
+        self.assertIn(os.path.join(self.plans, "plan.json"), note)
+        self.assertIn("/alydash:connect again", note)
+        self.assertIn("Work is switched off for alydash", note)
+        self.assertEqual(out.stderr.count("Work is switched off for alydash"), 1, out.stderr)
+
+    def test_a_relative_plan_path_is_logged_absolute(self):
+        plan = os.path.relpath(self.plan(self.two()), self.repo)
+        with self.desk(proposal=(403, {"error": "This token may not propose items."})) as desk:
+            desk.answer("POST", HEARTBEAT, 200, {"session": {"id": "s1"}})
+            out = self.propose(plan, self.exported(desk))
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        absolute = os.path.realpath(os.path.join(self.repo, plan))
+        self.assertIn(f"the plan file stays at {absolute}", self.escalated()[0]["note"])
+        self.assertIn(absolute, out.stderr)
+
+    def test_a_refusal_other_than_403_logs_nothing(self):
+        with self.desk(proposal=(400, {"error": "The plan is not a proposal."})) as desk:
+            out = self.propose(self.plan(self.two()), self.exported(desk))
+        self.assertEqual(out.returncode, 2)
+        self.assertEqual(self.escalated(), [])
+
+    def events_file(self):
+        found = [n for n in os.listdir(os.path.join(self.root, "boards")) if n.endswith(f"-{SLUG}.events.jsonl")][0]
+        return os.path.join(self.root, "boards", found)
 
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root reads a file of mode 000")
     def test_an_image_that_cannot_be_read_is_refused_by_name_without_a_traceback(self):

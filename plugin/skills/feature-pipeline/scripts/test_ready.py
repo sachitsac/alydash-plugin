@@ -31,7 +31,7 @@ import unittest
 import urllib.parse
 
 from test_credentials import CREDENTIALS_VARIABLE, NO_RUNS_SCOPES, entry
-from test_heartbeat import PIPELINE, PROXY_VARIABLES, TOKEN_VARIABLE, URL_VARIABLE, WORK_ITEM_VARIABLE, Listener, closed_port
+from test_heartbeat import PIPELINE, PROXY_VARIABLES, RUN_VARIABLES, TOKEN_VARIABLE, URL_VARIABLE, WORK_ITEM_VARIABLE, Listener, closed_port
 
 SECRET = "r3ady-s3cr3t-never-printed"
 ROUTE = "/api/work/criteria"
@@ -124,7 +124,7 @@ class ReadyHarness(unittest.TestCase):
     def run_pipeline(self, *args, env=None):
         environment = dict(os.environ)
         for name in (URL_VARIABLE, TOKEN_VARIABLE, CREDENTIALS_VARIABLE, WORK_ITEM_VARIABLE,
-                     "CLAUDE_CODE_SESSION_ID") + PROXY_VARIABLES:
+                     "CLAUDE_CODE_SESSION_ID") + PROXY_VARIABLES + RUN_VARIABLES:
             environment.pop(name, None)
         environment["PATH"] = self.path
         environment.update(env or {})
@@ -369,8 +369,27 @@ class ReadyReadsTheDescriptionCase(ReadyHarness):
             self.assertNotRegex(out.stdout, r"(?im)^pipeline: ready\b")
         self.assertEqual([call["args"] for call in self.gh_calls()],
                          [["pr", "view", "161", "--json", "body,headRefName"]])
-        # The desk's token is not handed to gh.
-        self.assertEqual(self.gh_calls()[0]["desk"], [])
+        # ALYDAS-1080, S3. gh is handed the desk's three names a sandbox
+        # machine's gh shim reads (here the store's path alone, the one set),
+        # and never the token.
+        self.assertEqual(self.gh_calls()[0]["desk"], [CREDENTIALS_VARIABLE])
+
+    def test_gh_is_handed_the_desk_its_start_and_its_store_and_never_the_token(self):
+        """ALYDAS-1080, S3 (criterion 7). On a sandbox machine `gh` is the
+        runner's shim, which reads ALYDASH_URL, ALYDASH_RUN_START and
+        ALYDASH_CREDENTIALS and refused with "this is not a sandbox run" when
+        all were taken away. Every other ALYDASH name, the token first, is not
+        passed."""
+        self.gh_says(pr_view(described("**By hand:**\nNone.")))
+        with Listener() as desk:
+            desk.answer("GET", ROUTE, 200, answer())
+            env = dict(self.stored(desk.url), **{URL_VARIABLE: desk.url, "ALYDASH_RUN_START": "start_1",
+                                                 TOKEN_VARIABLE: SECRET, WORK_ITEM_VARIABLE: KEY,
+                                                 "ALYDASH_RUN_BUDGET": "5", "ALYDASH_SEND_PROMPT": "0"})
+            out, said = self.ready_pr(env)
+            self.assertEqual(out.returncode, 0, said)
+        self.assertEqual(self.gh_calls()[0]["desk"], sorted([URL_VARIABLE, "ALYDASH_RUN_START", CREDENTIALS_VARIABLE]))
+        self.assertNotIn(TOKEN_VARIABLE, self.gh_calls()[0]["desk"])
 
     def test_a_written_step_answered_on_the_desk_is_ready_and_one_open_is_listed_once(self):
         text = "Set the key on the preview."

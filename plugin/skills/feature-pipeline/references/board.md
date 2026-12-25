@@ -48,6 +48,7 @@ Commit all three with the phase's other artifacts.
 | `render <slug>` | re-render the HTML |
 | `status <slug> [n]` | print the boundary block for phase n (default: current) |
 | `check <slug> <n>` | list what is missing before phase n can close |
+| `item <slug> [--item KEY] [--write]` | reads the run's work item (`--item`, else `ALYDASH_WORK_ITEM`, else the key its slug or branch names) with the run's own credential: its criteria with their row ids and ordinals, then its description, Context included; `--write` keeps them in `specs/<date>-<slug>-item.md`, which Phase 0 asks for. A criteria read refused or unreached exits 2, and with `--write` still writes the file, saying the item could not be read and why, and logs an escalated line; the goal doc then takes the criteria and Context from the desk by hand. A key guessed from the slug that the desk answers 400 or 404 is forgotten instead, and no file is written |
 
 `note`, `step` and `story` check every value against its bound before writing
 anything, so a refused call leaves the ledger as it was.
@@ -223,7 +224,7 @@ failure is recorded in the JSON and the board still renders.
 |---|---|
 | every | the phase has a plain line (`note <slug> <n> --plain "..."`); checked before its own artifacts |
 | every | no step is still todo: each one is named with its number and text, to tick with `step <slug> <n> <i> done` or drop with `step <slug> <n> <i> dropped --sub "<why>"`. A step being done is not held to it: the close finishes it |
-| 0 | a goal doc exists and names how each evidence item is observed |
+| 0 | a goal doc exists and names how each evidence item is observed; on a run with a desk credential and a work item, the item file `specs/<date>-<slug>-item.md` exists, written by `item <slug> --write` |
 | 1 | a design doc exists |
 | 2 | the design doc has `## Phase 2 verdict` and a prototype artifact was recorded (or the phase was skipped with a note) |
 | 3 | a plan exists and names the test written first |

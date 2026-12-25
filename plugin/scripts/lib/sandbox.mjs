@@ -116,7 +116,8 @@ export const DONE_PATH = '/api/runner/sandboxed/done';
 // What a run's token holds, as the desk mints it (runner-sandboxed's
 // pickup.ts RUN_TOKEN_SCOPES; tests/sandboxed-token-posts-evidence.test.ts
 // holds the two to each other).
-export const RUN_TOKEN_SCOPES = Object.freeze(['heartbeat:AgentSession', 'raise:Ask', 'read:WorkItem', 'attach:Attachment', 'tick:Criterion', 'read:Run']);
+// ALYDAS-1080, S2: and proposes items, the Phase 9 follow-ups.
+export const RUN_TOKEN_SCOPES = Object.freeze(['heartbeat:AgentSession', 'raise:Ask', 'read:WorkItem', 'attach:Attachment', 'tick:Criterion', 'read:Run', 'propose:Proposal']);
 
 const REPOSITORY_NAME = /^[A-Za-z0-9_-]+\/[A-Za-z0-9._-]+$/;
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);

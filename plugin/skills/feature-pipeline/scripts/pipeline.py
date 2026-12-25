@@ -2807,12 +2807,25 @@ def wrong_model_sentence(chosen, used):
         return None
     return f"It ran on {model_name(used)}, not {model_name(chosen)} as chosen."
 
-def advisor_models(u):
-    """The advisor's models in one message's usage: Claude Code writes an
-    advisor call only as an `iterations` entry of type `advisor_message`."""
+def advisor_calls(u):
+    """(model, usage) for each advisor call in one message's usage: Claude Code
+    writes an advisor call only as an `iterations` entry of type
+    `advisor_message`, with its own model and token counts. The message's
+    top-level usage leaves those tokens out (ALYDAS-1062), so each call is
+    priced on its own. A call that names no model comes back with "", which
+    no table prices."""
     its = u.get("iterations") if isinstance(u, dict) else None
-    return [it.get("model") for it in its or [] if isinstance(it, dict)
-            and it.get("type") == "advisor_message" and isinstance(it.get("model"), str) and it.get("model")]
+    return [(it.get("model") if isinstance(it.get("model"), str) else "", it)
+            for it in its or [] if isinstance(it, dict) and it.get("type") == "advisor_message"]
+
+def advisor_models(u):
+    """The advisor's models in one message's usage, each call that names one."""
+    return [m for m, _ in advisor_calls(u) if m]
+
+def priced_calls(model, u):
+    """ALYDAS-1062. Every call one message paid for, as (model, usage): the
+    message itself, then each advisor call it carries, at the advisor's model."""
+    return [(model, u)] + advisor_calls(u)
 
 def pick_main_model(outputs):
     """The base id with the most output tokens, from {base: output}, or None.
@@ -2897,11 +2910,12 @@ def compute_usage(run, events, desk=None):
                         main_out[base] = main_out.get(base, 0) + (u.get("output_tokens", 0) or 0)
                     advisor_seen += [base_model(m, desk) for m in advisor_models(u)]
                     add_usage(pt["tokens"], u)
-                    c = message_cost(model, u, rates, desk)
-                    if c is None:
-                        unpriced += 1; unpriced_models.add(model)
-                    else:
-                        pt["cost_usd"] += c; priced += 1
+                    for cm, cu in priced_calls(model, u):
+                        c = message_cost(cm, cu, rates, desk)
+                        if c is None:
+                            unpriced += 1; unpriced_models.add(cm)
+                        else:
+                            pt["cost_usd"] += c; priced += 1
             for ag in agents:
                 if start <= ag["first"] <= end:
                     pt["agents"] += 1
@@ -2914,12 +2928,13 @@ def compute_usage(run, events, desk=None):
                         if am:
                             sub_models.append(base_model(am, desk))
                         advisor_seen += [base_model(m, desk) for m in advisor_models(au)]
-                    costs = [message_cost(am, au, rates, desk) for am, au in ag.get("messages", [])]
+                    calls = [call for am, au in ag.get("messages", []) for call in priced_calls(am, au)]
+                    costs = [message_cost(cm, cu, rates, desk) for cm, cu in calls]
                     ag_cost = sum(c for c in costs if c is not None)
                     pt["cost_usd"] += ag_cost
                     priced += sum(1 for c in costs if c is not None)
                     unpriced += sum(1 for c in costs if c is None)
-                    unpriced_models.update(am for (am, _), c in zip(ag.get("messages", []), costs) if c is None)
+                    unpriced_models.update(cm for (cm, _), c in zip(calls, costs) if c is None)
                     row = {"phase": p["n"], "description": ag["description"], "model": ag["model"],
                            "first": ag["first"].isoformat(), "last": ag["last"].isoformat() if ag["last"] else "",
                            "wall_s": int((ag["last"] - ag["first"]).total_seconds()) if ag["last"] else 0,
@@ -4613,6 +4628,18 @@ def run_checks(run, n):
         if hits and "observed" not in open(hits[-1]).read().lower():
             probs.append(Problem("goal doc names no observation ('Observed by' per evidence item)",
                                  "the goal doc does not say who observes each piece of evidence"))
+        # ALYDAS-1080, S3. A run that can read its item with its own
+        # credential has read it: its criteria and its description, whose
+        # Context carries rulings the goal doc must keep (ALYDAS-1066 built in
+        # Electron for want of the Context that ruled Tauri). No credential or
+        # no item, nothing changes.
+        url, token, _ = desk_credentials()
+        if url and token and beat_item(run)[0]:
+            pattern = ITEM_FILE_PATTERN.format(slug=slug)
+            if not _find(root, pattern):
+                probs.append(Problem(f"item file missing ({root}/{pattern}): write it with item {slug} --write, "
+                                     f"which reads the item's criteria and description with the run's credential",
+                                     "the run's item has not been read from the desk into its item file"))
     elif n == 1:
         need(f"specs/*{slug}*design.md", "design doc")
     elif n == 2:
@@ -7428,7 +7455,11 @@ def cmd_evidence(a):
     if not os.path.isfile(a.plan):
         raise SystemExit(f"no plan at {a.plan}. The plan says which criteria this run showed and with which screenshots; it is yours to write.")
 
-    command = poster_command(repo) + ["--plan", a.plan]
+    # ALYDAS-1080, S3. A line may name its criterion by ordinal; the poster
+    # keys on the row id, so it is handed a copy with each resolved, and the
+    # person's plan is never edited.
+    handed = by_ordinal_copy(a, url, token)
+    command = poster_command(repo) + ["--plan", handed or a.plan]
     try:
         # S5. The poster reads the two variables itself, so a pair that came
         # from the plugin's store is handed to it the same way.
@@ -7440,6 +7471,9 @@ def cmd_evidence(a):
         beat = record_evidence(path, "escalated", EVIDENCE_REFUSED, f"{COULD_NOT_POST}: {failed}"[:LOG_NOTE_MAX])
         obey_the_write(path, beat)
         raise SystemExit(failed)
+    finally:
+        if handed:
+            os.unlink(handed)
 
     out = (answer.stdout or "") + (answer.stderr or "")
     print(redacted(out.strip(), token))
@@ -7465,6 +7499,65 @@ def cmd_evidence(a):
         raise SystemExit(f"pipeline: the desk did not take this run's evidence. The gate is not held open by it - "
                          f"close the phase and record the failure rather than claiming the board shows what it does not.")
     over_budget(obeyed)
+
+# ALYDAS-1080, S3. What the could-not-post line says when the criteria read
+# is refused 403: the token was not given read:WorkItem.
+NO_READ_WORK_ITEM = "the run's token lacks read:WorkItem, so the criteria's row ids could not be read"
+
+def by_ordinal_copy(a, url, token):
+    """The path of a temporary copy of the plan with each `ordinal` line
+    turned into the criterion's row id (and its text, where the line gives
+    none), or None when no line names one, so the plan is handed over as it
+    is and nothing is read. A line with an `id` is left as it is. An ordinal
+    that is not a whole number from 1, a plan naming none by `item`, or an
+    ordinal the item lacks exits 2 before anything posts, recording nothing,
+    as a missing plan does; a refused read is the could-not-post line, as
+    every way the desk refuses is. The copy is outside the repository, and
+    the caller removes it."""
+    try:
+        with open(a.plan, encoding="utf-8") as handle:
+            plan = json.load(handle)
+    except (OSError, ValueError):
+        return None  # the poster's own sentence says what is wrong with it
+    lines = plan.get("criteria") if isinstance(plan, dict) else None
+    wanted = [n for n, line in enumerate(lines if isinstance(lines, list) else [])
+              if isinstance(line, dict) and "id" not in line and "ordinal" in line]
+    if not wanted:
+        return None
+    for n in wanted:
+        ordinal = lines[n]["ordinal"]
+        if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 1:
+            die(f"criteria[{n}]'s ordinal is not a criterion's number (a whole number from 1); nothing was posted", 2)
+    key = plan.get("item")
+    if not isinstance(key, str) or not key.strip():
+        die("the plan names criteria by ordinal and no item to read them from; nothing was posted", 2)
+    key = key.strip()
+    try:
+        rows = read_criteria(url, token, key)
+    except Exception as e:
+        why = (f"{NO_READ_WORK_ITEM} ({refusal_words(e)})"
+               if isinstance(e, urllib.error.HTTPError) and e.code == 403
+               else f"the criteria's row ids could not be read ({refusal_words(e)})")
+        path = find_run(a.slug, a.root)
+        beat = record_evidence(path, "escalated", EVIDENCE_REFUSED,
+                               printable(redacted(f"{COULD_NOT_POST}: {why}", token))[:LOG_NOTE_MAX])
+        obey_the_write(path, beat)
+        raise SystemExit(printable(redacted(f"pipeline: nothing was posted. {why}", token)))
+    by_number = {row["ordinal"]: row for row in rows}
+    missing = [lines[n]["ordinal"] for n in wanted if lines[n]["ordinal"] not in by_number]
+    if missing:
+        die(printable(redacted(f"{key} has no criterion {', '.join(str(m) for m in missing)} "
+                               f"(it has {', '.join(str(o) for o in sorted(by_number)) or 'none'}); "
+                               f"nothing was posted", token)), 2)
+    copy = dict(plan, criteria=list(lines))
+    for n in wanted:
+        line = {k: v for k, v in lines[n].items() if k != "ordinal"}
+        row = by_number[lines[n]["ordinal"]]
+        copy["criteria"][n] = dict({"id": row["id"]}, **line, **({} if "text" in line else {"text": row["text"]}))
+    handle = tempfile.NamedTemporaryFile("w", suffix=".json", prefix="evidence-plan-", delete=False, encoding="utf-8")
+    with handle:
+        json.dump(copy, handle, ensure_ascii=False)
+    return handle.name
 
 def redacted(line, token):
     """The poster never prints the token and neither does this, in any spelling."""
@@ -7573,20 +7666,26 @@ def proposal_credential():
             f"{CONNECT} again to ask for it; nothing was sent", 2)
     return url, token, beats
 
-def proposal_call(url, token, method, route, body, what, slug=None, run=None):
+def proposal_call(url, token, method, route, body, what, slug=None, run=None, forbidden=None):
     """One request with the run's credential; its answer read as JSON, or exit
     2 with the desk's own sentence, the token taken out of every spelling.
     Gate 8: for the proposal itself (`slug` given), a 409 that names the Ask
     already raised says which and how to read it (W1), and a 404 for the run
-    it named says the run has not reported and how to raise it in none (R1)."""
+    it named says the run has not reported and how to raise it in none (R1).
+    ALYDAS-1080, S3: with `forbidden`, a 403 is handed the desk's words and
+    the line ends with what it answers, in place of the connect hint."""
     try:
         return json.loads(desk_request(url, token, method, route, body, timeout=PROPOSE_TIMEOUT_S) or b"{}")
     except DeskUnsafe as e:
         die(redacted(f"{what}: {e}", token), 2)
     except urllib.error.HTTPError as e:
         said = desk_said(e)
-        line = f"the desk refused {what} ({refusal_words(e, said)})"
-        if e.code == 403:
+        if e.code == 403 and forbidden:
+            # The desk's words once, at the end of the scope line.
+            line = f"the desk refused {what}" + forbidden(refusal_words(e, said))
+        else:
+            line = f"the desk refused {what} ({refusal_words(e, said)})"
+        if e.code == 403 and not forbidden:
             line += f"; the credential may lack Propose items: {CONNECT} again"
         ask = said.get("ask")
         if slug and e.code == 409 and isinstance(ask, str) and ask.strip():
@@ -7601,6 +7700,27 @@ def proposal_call(url, token, method, route, body, what, slug=None, run=None):
     except Exception as e:
         die(redacted(printable(f"{what} did not reach the desk: {type(e).__name__}: {e}"), token), 2)
 
+def propose_scope_refused(path, plan, token, said=None):
+    """ALYDAS-1080, S3. A run whose token cannot propose says so on its page:
+    an escalated line naming the scope and where the plan file was left,
+    beaten so it is there at once, and the same words for stderr. "Connect
+    again" only off a machine: a run started from the desk (ALYDASH_RUN_START)
+    has no connect to run, its token is the one its start minted.
+    Gate 8: "lacks" only for the stored entry's own scopes; a desk's 403
+    (`said`) is not always the scope (Work switched off answers 403 too), so
+    it says the desk refused it and the token may lack the scope. The desk's
+    words come last, so the cut to LOG_NOTE_MAX cannot take the plan file."""
+    line = ("propose could not raise the proposal: "
+            + (f"the desk refused it, and the token may lack Propose items ({PROPOSE_SCOPE})" if said
+               else f"the run's token lacks Propose items ({PROPOSE_SCOPE})")
+            + f"; the plan file stays at {plan}"
+            + ("" if beat_start() else f"; {CONNECT} again to ask for the scope")
+            + (f"; the desk said: {said}" if said else ""))
+    log_event(path, current_phase(load(path)), "escalated", printable(redacted(line, token))[:LOG_NOTE_MAX])
+    refresh(path)
+    obey_the_write(path, beat_the_write(path))
+    return line
+
 def cmd_propose(a):
     path = find_run(a.slug, a.root)
     run = load(path)
@@ -7612,13 +7732,22 @@ def cmd_propose(a):
     refusal, files = proposal_refusal(plan, os.path.dirname(os.path.abspath(a.plan)))
     if refusal:
         die(f"{refusal}; nothing was sent", 2)
+    # ALYDAS-1080, S3. A token without the scope says so on the run's page
+    # too, not only here: the stored entry's own list, before anything is
+    # sent, and the desk's 403 on any call, since a machine's entry lists the
+    # scopes the runner asked for, not the ones the desk minted.
+    url, token, _, scopes = desk_credentials(with_scopes=True)
+    kept = os.path.abspath(a.plan)
+    if url and token and scopes is not None and PROPOSE_SCOPE not in scopes:
+        die(printable(redacted(propose_scope_refused(path, kept, token), token)) + "; nothing was sent", 2)
+    forbidden = lambda said: "; " + propose_scope_refused(path, kept, token, said)
     url, token, beats = proposal_credential()
 
     named = []
     for entry, written, data in files:
         answer = proposal_call(url, token, "POST", PROPOSAL_IMAGES_ROUTE,
                                {"data": base64.b64encode(data).decode("ascii")},
-                               f"{written} (no proposal was sent)")
+                               f"{written} (no proposal was sent)", forbidden=forbidden)
         image = answer.get("image") if isinstance(answer, dict) else None
         if not isinstance(image, str) or not image:
             die(f"the desk's answer to {written} names no image; no proposal was sent", 2)
@@ -7635,7 +7764,7 @@ def cmd_propose(a):
     if "run" not in body:
         body["run"] = plain(run.get("slug"), "run") if beats else None
     answer = proposal_call(url, token, "POST", PROPOSALS_ROUTE, body, "the proposal",
-                           slug=plain(run.get("slug"), "run"), run=body["run"])
+                           slug=plain(run.get("slug"), "run"), run=body["run"], forbidden=forbidden)
     ask = answer.get("ask") if isinstance(answer, dict) else None
     if not isinstance(ask, str) or not ask:
         die("the desk's answer to the proposal names no Ask", 2)
@@ -7725,6 +7854,173 @@ def refusal_words(e, said=None):
         said = (desk_said(e) if said is None else said).get("error")
         return f"{e.code} {said}" if isinstance(said, str) and said.strip() else f"{e.code}"
     return f"{type(e).__name__}: {e}"
+
+
+# ---------- ALYDAS-1080, S3: a run reads its item with its own credential ----------
+#
+# A run on a machine has no desk MCP tools, so `read_item` is not there to
+# read the item's criteria, and nothing read its description, whose Context
+# carries the rulings (ALYDAS-1066 built in Electron because it could not
+# read the Context that ruled Tauri). `item <slug>` reads both with the
+# run's own credential: `GET /api/work/criteria?item=KEY` (each criterion's
+# row id, ordinal, text and met) and `GET /api/work/item?item=KEY` (its key,
+# title, kind and description). `--write` keeps them in
+# `specs/<date>-<slug>-item.md`, which Phase 0 asks for on a run with a desk
+# credential and an item. The key is `--item`, else the run's own
+# (`beat_item`: ALYDASH_WORK_ITEM, else the first key the slug or branch
+# names that the desk has not refused); a guessed key the desk has no item
+# for is forgotten as the beat forgets it, so Phase 0 stops asking for its
+# file. Any other refused or unreached criteria read exits 2, and with
+# `--write` still leaves the item file, saying the item could not be read,
+# why, and that the goal doc takes it from the desk by hand, with an
+# escalated line on the run's page: a desk-started run has nobody to
+# `--force` Phase 0 past a missing file. A desk from before the item route answers it 404 or 401: the
+# criteria are still printed and written, with a sentence saying the
+# description could not be read on this desk.
+
+ITEM_PATH = "/api/work/item"
+# This run's file as `item --write` names it, `<date>-<slug>-item.md`, and no
+# other run's: `*{slug}*` let run `desk` pass on `machine-desk`'s file.
+ITEM_FILE_PATTERN = "specs/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-{slug}-item.md"
+ITEM_UNREAD_ON_THIS_DESK = "the description could not be read on this desk"
+ITEM_OLDER_DESK = (401, 404)
+READ_WORK_ITEM_SCOPE = "read:WorkItem"
+
+def item_criteria(answer):
+    """The criteria of the criteria read's answer, each `{id, ordinal, text,
+    met}` as the desk gave it. Raises ValueError for an answer of another
+    shape."""
+    rows = answer.get("criteria") if isinstance(answer, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("the desk's answer has no list of criteria")
+    for row in rows:
+        ordinal = row.get("ordinal") if isinstance(row, dict) else None
+        if (not isinstance(row, dict) or not isinstance(row.get("id"), str) or not isinstance(row.get("text"), str)
+                or isinstance(ordinal, bool) or not isinstance(ordinal, int)):
+            raise ValueError("a criterion in the desk's answer is not id, ordinal and text")
+    return rows
+
+def read_criteria(url, token, key):
+    """The item's criteria, read with the run's credential. Raises what
+    `desk_request` raises, or ValueError for an answer of another shape."""
+    query = urllib.parse.urlencode({"item": key})
+    return item_criteria(json.loads(desk_request(url, token, "GET", f"{CRITERIA_PATH}?{query}", timeout=HOLD_TIMEOUT_S)))
+
+def item_file_text(key, description, rows):
+    """The item file: the description word for word, then the criteria by number."""
+    lines = [f"# {key}, as the desk has it", "", description.rstrip("\n"), "", "## Criteria", ""]
+    lines += [f"{row['ordinal']}. {row['text']} (id {row['id']})" for row in rows]
+    return "\n".join(lines) + "\n"
+
+def item_unread_means(e):
+    """What a refused or unreached criteria read means, in a sentence."""
+    if isinstance(e, DeskUnsafe):
+        return "the run's token may not be sent to the desk's address"
+    if not isinstance(e, urllib.error.HTTPError):
+        return "the desk could not be reached" if isinstance(e, OSError) else "the desk's answer could not be read"
+    if e.code == 403:
+        return f"the run's token may lack {READ_WORK_ITEM_SCOPE}, or Work is switched off for this app"
+    if e.code == 401:
+        return "the desk did not take the run's token: it may have expired or been revoked"
+    if e.code == 404:
+        return "the desk has no such item for this token's app"
+    return "the desk did not answer the read"
+
+def criteria_unread(a, run, path, key, token, e, said):
+    """ALYDAS-1080, Gate 8. The criteria read was refused or did not reach the
+    desk. With `--write`, the item file says so, so Phase 0 is not a dead end
+    for a run nobody can `--force` for, and an escalated line on the run's
+    page says it too; the goal doc then takes the item from the desk by hand.
+    Exit 2 either way, the token out of everything written or printed."""
+    words = refusal_words(e, said)
+    means = item_unread_means(e)
+    code = e.code if isinstance(e, urllib.error.HTTPError) else None
+    reconnect = ("" if beat_start() or code not in (401, 403)
+                 else f"; {CONNECT} again" + (f" to ask for {READ_WORK_ITEM_SCOPE}" if code == 403 else ""))
+    if not a.write:
+        die(printable(redacted(f"the desk could not be read for the criteria of {key} ({words}): {means}"
+                               f"{reconnect}; nothing was written", token)), 2)
+    folder = os.path.join(run["root"], "specs")
+    os.makedirs(folder, exist_ok=True)
+    target = os.path.abspath(os.path.join(folder, f"{dt.date.today().isoformat()}-{a.slug}-item.md"))
+    text = (f"# {key} could not be read from the desk\n\n"
+            f"{key} could not be read from the desk: its criteria read was answered ({words}). "
+            f"That means {means}{reconnect}.\n\n"
+            f"The goal doc takes the item's criteria and its description's Context from the desk by hand: "
+            f"read them on the desk and copy them in word for word.\n")
+    with open(target, "w", encoding="utf-8") as handle:
+        handle.write(redacted(text, token))
+    # The key, what it means and where the file is before the desk's own
+    # words, so the cut keeps them.
+    line = (f"item could not read {key} from the desk: {means}; {target} says so, and the goal doc takes the "
+            f"criteria and Context from the desk by hand{reconnect}; the desk answered {words}")
+    log_event(path, current_phase(load(path)), "escalated", printable(redacted(line, token))[:LOG_NOTE_MAX])
+    refresh(path)
+    obey_the_write(path, beat_the_write(path))
+    die(printable(redacted(f"the desk could not be read for the criteria of {key} ({words}): {means}{reconnect}; "
+                           f"wrote {target}, which says so: take the criteria and Context into the goal doc "
+                           f"from the desk by hand", token)), 2)
+
+def cmd_item(a):
+    path = find_run(a.slug, a.root)
+    run = load(path)
+    key, guessed = ((a.item or "").strip(), False) if (a.item or "").strip() else beat_item(run)
+    if not key:
+        die(f"this run names no work item ({WORK_ITEM_VARIABLE} is unset and its slug and branch name no key): "
+            f"name it with item {a.slug} --item KEY; nothing was read", 2)
+    url, token, _ = desk_credentials()
+    if not url or not token:
+        die(f"no desk is set ({DESK_WAYS}), so {key} was not read", NO_DESK_EXIT)
+
+    def refused(what, e):
+        die(printable(redacted(f"the desk could not be read for {what} of {key} ({refusal_words(e)}); "
+                               f"nothing was written", token)), 2)
+
+    try:
+        rows = read_criteria(url, token, key)
+    except Exception as e:
+        said = desk_said(e) if isinstance(e, urllib.error.HTTPError) else {}
+        # The beat's rule: a key guessed from the slug that the desk has no
+        # item for is not this run's item.
+        if guessed and isinstance(e, urllib.error.HTTPError) and e.code in (400, 404):
+            forget_item_guess(run, path, key)
+            die(printable(redacted(f"the desk has no item {key} for this run's credential ({refusal_words(e, said)}). "
+                                   f"The key was a guess from the run's slug or branch, so the run no longer names it; "
+                                   f"name the item with item {a.slug} --item KEY", token)), 2)
+        criteria_unread(a, run, path, key, token, e, said)
+
+    description, unread = None, None
+    try:
+        answer = json.loads(desk_request(url, token, "GET", f"{ITEM_PATH}?{urllib.parse.urlencode({'item': key})}",
+                                         timeout=HOLD_TIMEOUT_S))
+        description = answer.get("description") if isinstance(answer, dict) else None
+        if description is not None and not isinstance(description, str):
+            raise ValueError("the desk's answer has a description that is not text")
+        description = description or ""
+    except urllib.error.HTTPError as e:
+        if e.code not in ITEM_OLDER_DESK:
+            refused("the description", e)
+        unread = f"{ITEM_UNREAD_ON_THIS_DESK} ({refusal_words(e)}): read it on the desk and add its Context to the goal doc by hand"
+    except Exception as e:
+        refused("the description", e)
+
+    for row in rows:
+        print(printable(redacted(f"{row['id']}  {row['ordinal']}  {'met' if row.get('met') is True else 'open'}  {row['text']}", token)))
+    print()
+    if unread is not None:
+        print(printable(redacted(f"pipeline: {unread}", token)))
+    else:
+        for line in (description.splitlines() or ["(the item has no description)"]):
+            print(printable(redacted(line, token)))
+
+    if a.write:
+        folder = os.path.join(run["root"], "specs")
+        os.makedirs(folder, exist_ok=True)
+        target = os.path.join(folder, f"{dt.date.today().isoformat()}-{a.slug}-item.md")
+        text = item_file_text(key, unread if unread is not None else description, rows)
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(redacted(text, token))
+        print(f"wrote {target}")
 
 
 # ---------- ALYDAS-299, Gate 8 pass 2: the pull request's own By hand part ----------
@@ -7959,13 +8255,23 @@ def desk_step_key(step):
     return (step["when"], criterion, words, occurrence)
 
 GH_TIMEOUT_S = 30
+# The names a sandbox machine's gh shim reads (runner.mjs `hourOfGitHub`).
+GH_DESK_NAMES = (URL_VARIABLE, RUN_START_VARIABLE, CREDENTIALS_VARIABLE)
 
 def pull_request_body(number):
     """The pull request's description, read with `gh pr view N --json
     body,headRefName` in this repository. Answers (body, None), or (None, why)
     in plain words when gh is missing, is not signed in, cannot find it, or
-    answers something else. gh is not handed the desk's variables."""
-    env = {name: value for name, value in os.environ.items() if not name.startswith("ALYDASH")}
+    answers something else.
+
+    ALYDAS-1080, S3. gh is handed three of the desk's names when they are
+    set, ALYDASH_URL, ALYDASH_RUN_START and ALYDASH_CREDENTIALS (a path), and
+    no other ALYDASH name: on a sandbox machine `gh` is the runner's shim,
+    which reads those three to ask the desk for an hour of GitHub, and with
+    them taken away it refused "this is not a sandbox run". The token
+    variable is never one of them."""
+    env = {name: value for name, value in os.environ.items()
+           if not name.startswith("ALYDASH") or name in GH_DESK_NAMES}
     try:
         out = subprocess.run(["gh", "pr", "view", str(number), "--json", "body,headRefName"],
                              capture_output=True, text=True, timeout=GH_TIMEOUT_S, cwd=repo_root() or None, env=env)
@@ -8441,6 +8747,13 @@ def main():
     s.add_argument("--plan", required=True, help="the proposal in propose_items' shape, each prototype image named by "
                                                  "path (read from the plan file's folder)")
     s.set_defaults(fn=cmd_propose)
+    # ALYDAS-1080, S3. The run's item, read with its own credential.
+    s = sub.add_parser("item", help="read the run's item with its own desk credential, no MCP server: its criteria "
+                                    "(id, ordinal, met, text), then its description; exit 4 with no desk, 2 when refused")
+    s.add_argument("slug"); s.add_argument("--item", help="the item's key; default the run's own (ALYDASH_WORK_ITEM, "
+                                                          "else the key its slug or branch names)")
+    s.add_argument("--write", action="store_true", help="also write specs/<date>-<slug>-item.md, which Phase 0 asks for")
+    s.set_defaults(fn=cmd_item)
     s = sub.add_parser("proposal", help="read back a proposal propose raised: its state, its lines and its images")
     s.add_argument("slug"); s.add_argument("ask", help="the Ask id propose printed"); s.set_defaults(fn=cmd_proposal)
     # ALYDAS-175, S2. The run waits on the desk for a person's review of phase n.
