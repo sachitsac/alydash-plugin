@@ -2758,7 +2758,7 @@ def read_session(session):
                     cost["_spent_after"] = True
     agents = []
     for ap in glob.glob(os.path.join(os.path.dirname(t), session, "subagents", "agent-*.jsonl")):
-        first = None; tot = {}; last = None; model = ""; seen = set(); priced = []
+        first = None; tot = {}; last = None; model = ""; seen = set(); priced = []; said = None
         for d in iter_jsonl(ap):
             ts = parse_ts(d.get("timestamp"))
             if ts:
@@ -2773,10 +2773,12 @@ def read_session(session):
                 if key in seen:
                     continue
                 seen.add(key)
-                if u:
+                if u and ts:
                     # S4: each message kept with its own model and its usage
-                    # whole, cache_creation split included, to be priced one by one
-                    priced.append((m.get("model") or model, u))
+                    # whole, cache_creation split included, to be priced one by one.
+                    # ALYDAS-1108: and its own time, so it is filed where it was made.
+                    priced.append((ts, m.get("model") or model, u))
+                    said = said or ts
                 for k, v in u.items():
                     if isinstance(v, (int, float)):
                         tot[k] = tot.get(k, 0) + v
@@ -2788,7 +2790,12 @@ def read_session(session):
             except Exception:
                 meta = {}
         if first:
-            agents.append({"id": os.path.basename(ap)[6:-6], "first": first, "last": last,
+            # ALYDAS-1108. A helper's file opens with a line inherited from the
+            # session, stamped when the session wrote it, hours before the helper
+            # ran (903d7306: 22 helpers stamped 05:00:41, run 13 to 25 hours
+            # later). Its start is its first message.
+            stamped, first = first, said or first
+            agents.append({"id": os.path.basename(ap)[6:-6], "first": first, "last": last, "stamped": stamped,
                            "model": model, "usage": tot, "messages": priced,
                            "description": meta.get("description", "")})
     return msgs, agents, cost, turns
@@ -2893,6 +2900,114 @@ def phase_models(main_out, subagents, advisors):
                 out.append({"model": base, "role": role})
     return out[:MODELS_MOST]
 
+# ---------- ALYDAS-1107: calls Claude Code billed but never wrote ----------
+#
+# A compaction and an away recap are model calls Claude Code bills (its
+# `cost-state` lines count them) but writes only as a marker, never as a
+# message with usage. Measured over 89 bill windows on 65 sessions
+# (2026-12-26): a window with neither misses nothing on the main model in 7 of
+# 11; one with them misses 0.2% to 31%. The kind is known, the size is not, so
+# the gap is read off the bill: at each `cost-state` line whose total changed,
+# what it billed since the last one minus what was written since, per model
+# and counter. That gap is filed at the window's markers, each weighted by the
+# context it read (a compaction's preTokens, the context the main thread had
+# before a recap), in whole tokens. A window with no marker adds nothing: no
+# call is known to be missing there, and the fixtures and sessions whose bill
+# differs for other reasons stay as they were. Nothing is added after the last
+# bill line, a counter that comes out negative adds nothing, and a resumed
+# segment (a new startTime) restarts its own counters.
+
+BILL_COUNTERS = {"input_tokens": "inputTokens", "cache_creation_input_tokens": "cacheCreationInputTokens",
+                 "cache_read_input_tokens": "cacheReadInputTokens", "output_tokens": "outputTokens"}
+UNWRITTEN_MARKERS = ("compact_boundary", "away_summary")
+
+def whole_shares(total, weights):
+    """`total` split by `weights` in whole numbers that add up to it: each
+    share rounded down, the rest one apiece to the largest remainders."""
+    whole = sum(weights)
+    exact = [total * w / whole for w in weights]
+    shares = [int(x) for x in exact]
+    for i in sorted(range(len(exact)), key=lambda i: shares[i] - exact[i])[:total - sum(shares)]:
+        shares[i] += 1
+    return shares
+
+def unwritten_calls(session, agents, desk=None):
+    """[(ts, model, usage)]: the billed calls the session never wrote, placed
+    at their markers. `agents` is read_session's, whose messages the bill
+    counts too."""
+    t = find_transcript(session)
+    if not t:
+        return []
+    helper = sorted(((ts, m, u) for ag in agents for ts, m, u in ag["messages"]), key=lambda x: x[0])
+    hi = 0
+    out, seen, prev, last_total = [], set(), {}, {}
+    written = {}; markers = []; ts = None; ctx = 0
+
+    def count(model, u):
+        acc = written.setdefault(base_model(model, desk), {})
+        for c in BILL_COUNTERS:
+            acc[c] = acc.get(c, 0) + (u.get(c, 0) or 0)
+
+    for d in iter_jsonl(t):
+        stamp = parse_ts(d.get("timestamp"))
+        if stamp:
+            ts = stamp
+        typ = d.get("type")
+        if typ == "assistant":
+            m = d.get("message") or {}
+            u = m.get("usage") or {}
+            key = m.get("id") or d.get("requestId") or d.get("uuid")
+            if u and key not in seen and not spent_nothing(m.get("model"), u):
+                seen.add(key)
+                for cm, cu in priced_calls(m.get("model") or "", u):
+                    count(cm, cu)
+            if u:
+                ctx = sum((u.get(c, 0) or 0) for c in ("input_tokens", "cache_read_input_tokens",
+                                                       "cache_creation_input_tokens"))
+        elif typ == "system" and d.get("subtype") in UNWRITTEN_MARKERS and stamp:
+            if d.get("subtype") == "compact_boundary":
+                weight = (d.get("compactMetadata") or {}).get("preTokens") or 0
+            else:
+                weight = ctx
+            markers.append((stamp, weight if isinstance(weight, (int, float)) and weight > 0 else 1))
+        elif typ == "cost-state" and ts:
+            seg = d.get("startTime")
+            if seg in last_total and d.get("totalCostUSD") == last_total[seg]:
+                continue
+            last_total[seg] = d.get("totalCostUSD")
+            while hi < len(helper) and helper[hi][0] <= ts:
+                for cm, cu in priced_calls(helper[hi][1], helper[hi][2]):
+                    count(cm, cu)
+                hi += 1
+            bill = {}
+            for model, mu in (d.get("modelUsage") or {}).items():
+                acc = bill.setdefault(base_model(model, desk), {})
+                for c, k in BILL_COUNTERS.items():
+                    acc[c] = acc.get(c, 0) + (mu.get(k) or 0)
+            # Gate 8, F1. Running totals per segment, not one window at a
+            # time: `counted` is everything written in the segment, plus what
+            # was added, plus any gap a window left unplaced. A window that
+            # wrote more than its bill grew is the bill behind, and when it
+            # catches up only what the bill holds beyond `counted` is added.
+            counted = prev.setdefault(seg, {})
+            for model, w in written.items():
+                acc = counted.setdefault(model, {})
+                for c in BILL_COUNTERS:
+                    acc[c] = acc.get(c, 0) + w.get(c, 0)
+            weight = sum(w for _, w in markers)
+            for model, acc in bill.items():
+                have = counted.setdefault(model, {})
+                gap = {c: max(0, acc[c] - have.get(c, 0)) for c in BILL_COUNTERS}
+                for c in BILL_COUNTERS:
+                    have[c] = max(have.get(c, 0), acc[c])
+                if not any(gap.values()) or not weight:
+                    continue
+                shares = {c: whole_shares(v, [w for _, w in markers]) for c, v in gap.items()}
+                for i, (at, _) in enumerate(markers):
+                    out.append((at, model, {c: shares[c][i] for c in gap}))
+            written = {}; markers = []
+    return out
+
 def add_usage(acc, u):
     acc["input"] = acc.get("input", 0) + u.get("input_tokens", 0)
     acc["cache_write"] = acc.get("cache_write", 0) + u.get("cache_creation_input_tokens", 0)
@@ -2924,8 +3039,35 @@ def compute_usage(run, events, desk=None):
         sessions |= w["sessions"]
     sessions = sorted(s for s in sessions if s)
     data = {s: read_session(s) for s in sessions}
+    unwritten = {s: unwritten_calls(s, data[s][1], desk) for s in sessions}
     rates_by_session = {s: calibrate_rates(data[s][2], desk) for s in sessions}
     now = dt.datetime.now(dt.timezone.utc)
+    spans = {n: (w["start"], w["end"] or now) for n, w in windows.items() if w["start"]}
+
+    def phase_of(ts):
+        """ALYDAS-1108. The one phase a helper's message is filed in: the window
+        that holds it (the one started latest, where two overlap), else the
+        phase that ended last before it, else None."""
+        inside = [n for n, (a, b) in spans.items() if a <= ts <= b]
+        if inside:
+            return max(inside, key=lambda n: spans[n][0])
+        ended = [n for n, (a, b) in spans.items() if b <= ts]
+        return max(ended, key=lambda n: spans[n][1]) if ended else None
+
+    placed = {}  # (session, helper id) -> {"home": phase, phase: [(model, usage)]}
+    for s in sessions:
+        for ag in data[s][1]:
+            # M2 (Sachit, 2026-12-26): a helper counts for the run whose window
+            # holds its first stamped line, as before, so a run's total does not
+            # move; each of its calls is still filed where it was made.
+            joined = ag["stamped"]
+            home = phase_of(joined)
+            if home is None or not (spans[home][0] <= joined <= spans[home][1]):
+                continue
+            parts = placed.setdefault((s, ag["id"]), {"home": home})
+            for ts, am, au in ag["messages"]:
+                n = phase_of(ts)
+                parts.setdefault(home if n is None else n, []).append((am, au))
     total = {"tokens": {}, "cost_usd": 0.0, "agents": 0, "wall_s": 0, "active_s": 0, "sessions": sessions,
              "api_s": None, "cost_known": False}
     agent_rows = []
@@ -2954,36 +3096,53 @@ def compute_usage(run, events, desk=None):
                         main_out[base] = main_out.get(base, 0) + (u.get("output_tokens", 0) or 0)
                     advisor_seen += [base_model(m, desk) for m in advisor_models(u)]
                     add_usage(pt["tokens"], u)
+                    for _, au in advisor_calls(u):  # ALYDAS-1109
+                        add_usage(pt["tokens"], au)
                     for cm, cu in priced_calls(model, u):
                         c = message_cost(cm, cu, rates, desk)
                         if c is None:
                             unpriced += 1; unpriced_models.add(cm)
                         else:
                             pt["cost_usd"] += c; priced += 1
+            for ts, model, u in unwritten[s]:  # ALYDAS-1107
+                if start <= ts <= end:
+                    add_usage(pt["tokens"], u)
+                    # Gate 8, F2. A share is many calls added up, not one long
+                    # prompt, so it takes the session's own rate for its model
+                    # even where a long tier would price one message.
+                    base = base_model(model, desk)
+                    c = rates[base] * weighted(u) if base in rates else message_cost(model, u, rates, desk)
+                    if c is None:
+                        unpriced += 1; unpriced_models.add(model)
+                    else:
+                        pt["cost_usd"] += c; pt["unwritten_usd"] = pt.get("unwritten_usd", 0.0) + c; priced += 1
             for ag in agents:
-                if start <= ag["first"] <= end:
+                parts = placed.get((s, ag["id"]))
+                if not parts:
+                    continue
+                here = parts.get(p["n"], [])
+                for am, au in here:
+                    add_usage(pt["tokens"], au)
+                    for _, aau in advisor_calls(au):  # ALYDAS-1109
+                        add_usage(pt["tokens"], aau)
+                    if am:
+                        sub_models.append(base_model(am, desk))
+                    advisor_seen += [base_model(m, desk) for m in advisor_models(au)]
+                calls = [call for am, au in here for call in priced_calls(am, au)]
+                costs = [message_cost(cm, cu, rates, desk) for cm, cu in calls]
+                pt["cost_usd"] += sum(c for c in costs if c is not None)
+                priced += sum(1 for c in costs if c is not None)
+                unpriced += sum(1 for c in costs if c is None)
+                unpriced_models.update(cm for (cm, _), c in zip(calls, costs) if c is None)
+                if parts["home"] == p["n"]:
                     pt["agents"] += 1
-                    add_usage(pt["tokens"], {
-                        "input_tokens": ag["usage"].get("input_tokens", 0),
-                        "cache_creation_input_tokens": ag["usage"].get("cache_creation_input_tokens", 0),
-                        "cache_read_input_tokens": ag["usage"].get("cache_read_input_tokens", 0),
-                        "output_tokens": ag["usage"].get("output_tokens", 0)})
-                    for am, au in ag.get("messages", []):
-                        if am:
-                            sub_models.append(base_model(am, desk))
-                        advisor_seen += [base_model(m, desk) for m in advisor_models(au)]
-                    calls = [call for am, au in ag.get("messages", []) for call in priced_calls(am, au)]
-                    costs = [message_cost(cm, cu, rates, desk) for cm, cu in calls]
-                    ag_cost = sum(c for c in costs if c is not None)
-                    pt["cost_usd"] += ag_cost
-                    priced += sum(1 for c in costs if c is not None)
-                    unpriced += sum(1 for c in costs if c is None)
-                    unpriced_models.update(cm for (cm, _), c in zip(calls, costs) if c is None)
+                    whole = [call for _, am, au in ag["messages"] for call in priced_calls(am, au)]
+                    wcosts = [message_cost(cm, cu, rates, desk) for cm, cu in whole]
                     row = {"phase": p["n"], "description": ag["description"], "model": ag["model"],
                            "first": ag["first"].isoformat(), "last": ag["last"].isoformat() if ag["last"] else "",
                            "wall_s": int((ag["last"] - ag["first"]).total_seconds()) if ag["last"] else 0,
                            "output": ag["usage"].get("output_tokens", 0),
-                           "cost_usd": ag_cost if costs and None not in costs else None}
+                           "cost_usd": sum(wcosts) if wcosts and None not in wcosts else None}
                     pt["agent_list"].append(row); agent_rows.append(row)
         pt["cost_known"] = priced > 0 and unpriced == 0
         pt["cost_usd"] = round(pt["cost_usd"], 2) if pt["cost_known"] else None
@@ -2996,6 +3155,8 @@ def compute_usage(run, events, desk=None):
             total["tokens"][k] = total["tokens"].get(k, 0) + v
         total["cost_usd"] += pt["cost_usd"] or 0.0; total["agents"] += pt["agents"]; total["wall_s"] += pt["wall_s"]
         total["active_s"] += pt["active_s"]
+        if pt.get("unwritten_usd"):
+            total["unwritten_usd"] = total.get("unwritten_usd", 0.0) + pt["unwritten_usd"]
     total["cost_known"] = run_priced > 0 and run_unpriced == 0
     # session-level facts straight from cost-state, when present
     api = 0; sess_cost = 0.0; any_cost = False
@@ -3024,6 +3185,9 @@ def compute_usage(run, events, desk=None):
     if total["cost_known"]:
         total["cost_note"] = ("priced per message: a session's own cost-state rate where it has one, "
                               "else the desk's prices, else list prices of 2026-12-21")
+        if total.get("unwritten_usd"):
+            total["cost_note"] += (f", with ${total['unwritten_usd']:.2f} of compactions and recaps "
+                                   "Claude Code billed but did not write")
     elif unpriced_models:
         total["cost_note"] = "no price for " + ", ".join(sorted(m or "an unnamed model" for m in unpriced_models))
     else:
