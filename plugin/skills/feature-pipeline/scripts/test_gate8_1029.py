@@ -244,7 +244,8 @@ class NoOriginHeadCase(w3.Wave3Case):
         self.assertNotEqual(filled, command, "the advice names no place for the branch")
         ran = subprocess.run(filled, shell=True, cwd=self.tmp.name, capture_output=True, text=True)
         self.assertEqual(ran.returncode, 0, f"{filled}: {ran.stderr}")
-        out = self.ok("phase", "scratch", "1", "start", env=MACHINE)
+        # ALYDAS-1081: Phase 0 is still running, so its restart is the second event.
+        out = self.ok("phase", "scratch", "0", "start", env=MACHINE)
         self.assertNotIn("default branch is not known", out.stderr)
         self.assertEqual(self.origin_refs(origin).get(f"refs/heads/{BRANCH}"), self.git("rev-parse", "HEAD"))
 

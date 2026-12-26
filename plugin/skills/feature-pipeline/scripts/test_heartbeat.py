@@ -1908,14 +1908,15 @@ class HeartbeatCase(ScratchRunCase):
         self.init_scratch("--hold", "none")  # S5: starts a phase past Phase 2
         self.assertEqual([p.get("purpose") for p in self.board()["phases"]], [None] * 10)
         for n, _, _, _ in P.PHASES:
-            out = self.run_pipeline("phase", "scratch", str(n), "start")
+            # ALYDAS-1081: the phase before is still running, so the start is forced.
+            out = self.run_pipeline("phase", "scratch", str(n), "start", "--force", "test: ALYDAS-1081, starts each phase in turn without closing the one before")
             self.assertEqual(out.returncode, 0, out.stderr)
             self.assertEqual(self.board()["phases"][n]["purpose"], P.PHASE_PURPOSE[n])
             self.assertEqual([p.get("purpose") for p in self.board()["phases"][n + 1:]], [None] * (9 - n))
         run = self.board()
         run["phases"][3]["purpose"] = "What an older skill said Plan was for."
         self.write_board(run)
-        out = self.run_pipeline("phase", "scratch", "3", "start")
+        out = self.run_pipeline("phase", "scratch", "3", "start", "--force", "test: ALYDAS-1081, earlier phases left running")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(self.board()["phases"][3]["purpose"], P.PHASE_PURPOSE[3])
         # Closing does not stamp it: a phase closed without a start keeps what it had.
@@ -1997,7 +1998,8 @@ class HeartbeatCase(ScratchRunCase):
         self.write_board(run)
         with Listener() as desk:
             env = {URL_VARIABLE: desk.url, TOKEN_VARIABLE: "t0k3n"}
-            out = self.run_pipeline("phase", "scratch", "1", "start", env=env)
+            # ALYDAS-1081: Phase 0 is still running, so the start is forced.
+            out = self.run_pipeline("phase", "scratch", "1", "start", "--force", "test: Phase 0 left running", env=env)
             self.assertEqual(out.returncode, 0, out.stderr)
             phases = desk.bodies()[0]["ledger"]["phases"]
         self.assertEqual(phases[0]["story"], {
@@ -2327,7 +2329,8 @@ class HeartbeatCase(ScratchRunCase):
         self.init_scratch("--hold", "none")  # S5: starts a phase past Phase 2
         self.assertEqual({len(p.get("steps") or []) for p in self.board()["phases"]}, {0})
         for n, _, _, _ in P.PHASES:
-            out = self.run_pipeline("phase", "scratch", str(n), "start")
+            # ALYDAS-1081: the phase before is still running, so the start is forced.
+            out = self.run_pipeline("phase", "scratch", str(n), "start", "--force", "test: ALYDAS-1081, starts each phase in turn without closing the one before")
             self.assertEqual(out.returncode, 0, out.stderr)
             self.assertEqual(self.steps_of(n), [{"text": t, "state": "todo" if i else "doing", "sub": ""}
                                                 for i, t in enumerate(P.PHASE_STEPS[n])])
@@ -2336,7 +2339,7 @@ class HeartbeatCase(ScratchRunCase):
         out = self.run_pipeline("step", "scratch", "5", "1", "done", "--sub", "3 red first")
         self.assertEqual(out.returncode, 0, out.stderr)
         ticked = self.steps_of(5)
-        out = self.run_pipeline("phase", "scratch", "5", "start")
+        out = self.run_pipeline("phase", "scratch", "5", "start", "--force", "test: ALYDAS-1081, earlier phases left running")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(self.steps_of(5), ticked)
         # A phase whose steps the agent wrote is not seeded over either.
@@ -2344,7 +2347,7 @@ class HeartbeatCase(ScratchRunCase):
         run["phases"][3]["status"] = "pending"
         run["phases"][3]["steps"] = [{"text": "Only this", "state": "todo", "sub": ""}]
         self.write_board(run)
-        out = self.run_pipeline("phase", "scratch", "3", "start")
+        out = self.run_pipeline("phase", "scratch", "3", "start", "--force", "test: ALYDAS-1081, earlier phases left running")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(self.steps_of(3), [{"text": "Only this", "state": "doing", "sub": ""}])
 
@@ -2557,7 +2560,9 @@ class HeartbeatCase(ScratchRunCase):
         self.assertEqual((phase["status"], phase["forced"]), ("done", "the steps were not kept in a scratch run"))
         self.assertIn("todo", {s["state"] for s in phase["steps"]})
         for n, event in ((1, "failed"), (3, "blocked"), (4, "skipped")):
-            self.assertEqual(self.run_pipeline("phase", "scratch", str(n), "start").returncode, 0)
+            # ALYDAS-1081: Phase 3 is left blocked, so Phase 4's start is forced.
+            self.assertEqual(self.run_pipeline("phase", "scratch", str(n), "start", "--force",
+                                               "test: after a blocked phase").returncode, 0)
             out = self.run_pipeline("phase", "scratch", str(n), event, "--note", "a scratch run")
             self.assertEqual(out.returncode, 0, f"{event}: {out.stderr}")
             self.assertEqual(self.board()["phases"][n]["status"], event)
@@ -2895,7 +2900,8 @@ class HeartbeatCase(ScratchRunCase):
             body, _ = beat("step", "scratch", "6", "Mine too", "--add")
             body, _ = beat("step", "scratch", "6", "1", "todo")
             self.assertEqual(states(body, 6), ["todo", "todo"])
-            beat("phase", "scratch", "6", "start")
+            # ALYDAS-1081: Phase 0 is still running, so the start is forced.
+            beat("phase", "scratch", "6", "start", "--force", "test: Phase 0 left running")
             body, _ = beat("phase", "scratch", "6", "blocked")
             self.assertEqual(states(body, 6), ["doing", "todo"])
             body, _ = beat("step", "scratch", "6", "1", "todo")
@@ -2910,7 +2916,7 @@ class HeartbeatCase(ScratchRunCase):
             # Every state on every step, each from the same place: three steps, the
             # one named doing and the others to-do. Whatever it is moved to, one is
             # doing afterwards: itself if it was told doing, else the next round.
-            beat("phase", "scratch", "5", "start")
+            beat("phase", "scratch", "5", "start", "--force", "test: ALYDAS-1081, Phase 0 left running")
             for i in (0, 1, 2):
                 for state in P.STEP_STATES:
                     run = self.board()
@@ -2927,7 +2933,7 @@ class HeartbeatCase(ScratchRunCase):
             commands = [("step", "scratch", "5", str(i), state) + (("--sub", "Not needed.") if state == "dropped" else ())
                         for i in (1, 2, 3) for state in P.STEP_STATES]
             commands += [("step", "scratch", "5", "2", "--sub", "a line"), ("note", "scratch", "5", "--clear", "steps"),
-                         ("phase", "scratch", "5", "start")]
+                         ("phase", "scratch", "5", "start", "--force", "test: ALYDAS-1081, Phase 0 left running")]
             self.assertEqual(len(commands), 3 * len(P.STEP_STATES) + 3)
             shuffle, sent, added, before_the_walk = random.Random(225), 0, 0, held.get(5, 0)
             for round_ in range(4):
@@ -3225,8 +3231,9 @@ class HeartbeatCase(ScratchRunCase):
             ok("step", "scratch", "0", str(i), "done")
         self.assertEqual([s["state"] for s in self.steps_of(0)], ["doing", "done", "done", "done"])
         refused(0, f'step 1 ("{usual[0]}") is')
-        # Blocked by hand: it has started, so the same.
-        ok("phase", "scratch", "1", "start")
+        # Blocked by hand: it has started, so the same. ALYDAS-1081: Phase 0
+        # is left running on purpose, so the start is forced.
+        ok("phase", "scratch", "1", "start", "--force", "test: Phase 0 left running")
         ok("phase", "scratch", "1", "blocked", "--note", "a scratch run")
         refused(1, ", ".join(f'step {i} ("{text}")' for i, text in enumerate(pipeline_module().PHASE_STEPS[1], start=1)) + " are")
         # Every step done or dropped: it clears, and the run log says how many.
@@ -8501,6 +8508,8 @@ class HoldsCase(HoldHelpers, ScratchRunCase):
         self.assertEqual(self.run_pipeline("phase", "scratch", "4", "start").returncode, 2)
         # An earlier phase is not held back by a later holding one.
         self.assertEqual(self.run_pipeline("phase", "scratch", "1", "start").returncode, 0)
+        # ALYDAS-1081: Phase 2 waits on Phase 1 being closed.
+        self.assertEqual(self.run_pipeline("phase", "scratch", "1", "done", "--force", "test: Phase 1 closed").returncode, 0)
         self.assertEqual(self.run_pipeline("phase", "scratch", "2", "start").returncode, 0)
         with self.asking_desk() as desk:
             desk.answer("GET", "/api/asks", 401, {"error": "no"})
@@ -8614,6 +8623,13 @@ class HoldsCase(HoldHelpers, ScratchRunCase):
         """`set holds none` lifts the wait; `set holds 2` puts it back."""
         self.phase_2_ready()
         self.assertEqual(self.run_pipeline("set", "scratch", "holds", "none").returncode, 0)
+        # ALYDAS-1081: the hold is lifted, so what refuses now is Phase 2 still
+        # running, and closing it by hand lets Phase 3 start.
+        out = self.run_pipeline("phase", "scratch", "3", "start")
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertNotIn("hold scratch 2", out.stderr)
+        self.assertIn("Phase 2 (Prototype) is still running", out.stderr)
+        self.assertEqual(self.run_pipeline("phase", "scratch", "2", "done", "--force", "test: Phase 2 closed").returncode, 0)
         self.assertEqual(self.run_pipeline("phase", "scratch", "3", "start").returncode, 0)
 
     def test_every_beat_sends_holds(self):
@@ -8772,6 +8788,10 @@ class HoldGateSixCase(HoldHelpers, ScratchRunCase):
             with self.subTest(phase=n, phase_2="skipped"):
                 out = self.run_pipeline("phase", "scratch", str(n), "start")
                 self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                # ALYDAS-1081: the next start waits on this one being closed.
+                if n < 8:
+                    self.assertEqual(self.run_pipeline("phase", "scratch", str(n), "done", "--force",
+                                                       "test: closed by hand").returncode, 0)
         out = self.run_pipeline("phase", "scratch", "9", "start")
         self.assertEqual(out.returncode, 2, "Phase 8 still waits: " + out.stdout + out.stderr)
         self.assertIn("hold scratch 8", out.stderr)

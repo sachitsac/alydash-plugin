@@ -118,6 +118,14 @@ each step as it finishes, not all at the end: the board and the desk mark a
 phase whose steps were all ticked within seconds of each other with "Steps
 ticked together at the end".
 
+A phase starts only once every phase before it is closed: `phase <slug> <n>
+start` exits 2 while an earlier phase is still running or blocked, naming it
+and what its own `done` would still refuse on, and writes, sends and commits
+nothing. Close that phase first (a refused close is not a close). Restarting
+the open phase itself, or reopening an earlier one, is allowed. `--force
+"<reason>"` starts anyway for a person's ruling; a desk-started run is never
+offered it, and is pointed at the close, or at `--ruled` or a hold for Gate 4.
+
 On a machine (`ALYDASH_RUN_START` set), a Phase 2 or Gate 7 render is a
 screenshot of a route in the running desk, with its own font and shell, and
 `note --render` records where it was taken before `hold 2` or `hold 7`, which

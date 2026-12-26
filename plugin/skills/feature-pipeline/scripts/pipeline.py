@@ -1307,6 +1307,46 @@ def refuse_unheld(run, n, event):
                       f"(or pass --force \"reason\" to start anyway, recorded on the board).", file=sys.stderr)
                 sys.exit(2)
 
+def refuse_open_before(path, run, n):
+    """ALYDAS-1081. Exit 2 when `phase n start` would start while an earlier
+    phase is still running (`active`) or `blocked`, naming the first such
+    phase and what it still needs: the plain words of the problems its own
+    `done` would refuse on (`run_checks`), led, for a blocked phase, by the
+    reason its last `blocked` event gave. Runs before `stamp_phase`, so a
+    refused start writes no event, sends no beat and makes no commit; the
+    refusal is not logged either, since nothing changed. Pending, done,
+    skipped and failed phases are not open. Restarting phase n itself, or
+    starting an earlier phase, is never refused here. `--force` passes it, as
+    it passes the hold check beside it, though a desk-started run is never
+    offered it (Gate 8, F1). A phase whose number is not a number
+    (a hand-edited ledger) is passed over rather than read."""
+    for p in run["phases"]:
+        h = p.get("n")
+        if not isinstance(h, int) or isinstance(h, bool) or h >= n or p.get("status") not in ("active", "blocked"):
+            continue
+        label = "Gate" if p.get("kind") == "gate" else "Phase"
+        state = "running" if p["status"] == "active" else "blocked"
+        problems = run_checks(run, h)
+        needs = [problem.plain for problem in problems]
+        if p["status"] == "blocked":
+            why = next((e.get("note") for e in reversed(read_events(path))
+                        if e.get("phase") == h and e.get("event") == "blocked"), "")
+            needs.insert(0, f"it was blocked: {why}" if said(why or "") else "it was blocked")
+        slug = run["slug"]
+        # Gate 8, F1. A desk-started run has nobody to rule with --force
+        # (ALYDAS-1029, K-1): it is offered the close alone, and for a NOT
+        # CONFIRMED verdict its own ruling or a hold, as `phase 4 done` says.
+        if beat_start() is None:
+            way = f"Close it with phase {slug} {h} done (or pass --force \"reason\" to start anyway, recorded on the board)."
+        elif any(problem.key == UNCONFIRMED for problem in problems):
+            way = (f"Close it with phase {slug} {h} done --ruled \"<the run's ruling>\", or hold for a person with "
+                   f"hold {slug} {h}.")
+        else:
+            way = f"Close it with phase {slug} {h} done."
+        print(printable(f"phase {n} cannot start: {label} {h} ({p.get('name', '')}) is still {state}, and it still "
+                        f"needs: {'; '.join(needs) if needs else 'nothing it checks'}. {way}"), file=sys.stderr)
+        sys.exit(2)
+
 def refuse_skipped_review(run):
     """ALYDAS-223, S2. Exit 2 when Phase 8 would be skipped on a run whose
     changed files include a rendered surface, or cannot be worked out."""
@@ -1367,6 +1407,10 @@ def cmd_phase(a):
             die(refused, 2)
     if not a.force:
         refuse_unheld(run, a.n, a.event)
+        # ALYDAS-1081. After the hold check, so a start past a holding phase
+        # keeps its own words (run hold), and before anything is written.
+        if a.event == "start":
+            refuse_open_before(path, run, a.n)
     if a.ruled is not None:
         # The ruling is the decision the run logged, in Gate 4, before the
         # close: the desk's log reads it where the verdict was.
