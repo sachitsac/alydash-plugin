@@ -371,8 +371,9 @@ When the run reports to a desk (the block's `Board` line is a page on it), the
 desk is where the person follows the work, so these go there and not only into
 the chat or a document. The tools are the desk's MCP tools, on the server
 connected for this repository's app: their names end in `raise_ask`,
-`read_ask`, `propose_items`, `propose_criteria`, `read_proposal`, `read_item`,
-`write_note`, `tick_criterion` and `attach_evidence`. With several desk
+`read_ask`, `propose_items`, `propose_criteria`, `propose_drops`,
+`read_proposal`, `read_item`, `write_note`, `tick_criterion` and
+`attach_evidence`. With several desk
 servers connected, use the one whose `list_items` answers with this app's item
 keys. With none connected, say so once and carry on in chat. A desk tool the
 run expects that is missing from the session means the session's tool list is
@@ -440,6 +441,18 @@ and why, and the goal doc takes the criteria and Context from the desk by hand.
   secrets out of both: no share token, password or key in the link, and no
   token, key or private data on screen in a screenshot.
   Approving puts the link and screenshots on every item the proposal made.
+- **Drops and merges are proposed too.** A run that finds items on the board
+  to drop (shipped under another key, no longer wanted) or to fold into
+  another (the same work twice) proposes them with `propose_drops`, or from
+  disk with `python3 "$PIPE" propose <slug> --plan <file.json>`, whose lines
+  each carry `op` (`"drop_item"` or `"merge_item"`), `item` (the key),
+  `into` (for a merge, the key of the item it folds into), `group` (a short
+  label the person approves lines by, up to 80 characters) and `reason` (up
+  to 500). Nothing changes on any item until the person approves; a merge
+  drops its item and notes the one it folds into, which is not moved. At
+  most 200 lines, and a drops proposal carries no other kind of line and no
+  prototype:
+  `{"title": "Triage the backlog", "lines": [{"op": "drop_item", "item": "ALY-412", "group": "Shipped under another key", "reason": "Shipped as ALY-540"}, {"op": "merge_item", "item": "ALY-418", "into": "ALY-377", "group": "Duplicates", "reason": "The same login bug, reported twice"}]}`.
 - **The item's criteria are what done looks like.** Read them at Phase 0,
   plan each slice against the ones it closes, and put those in every
   builder's brief (`references/phases.md` §0, §3 and §5). Check the set as

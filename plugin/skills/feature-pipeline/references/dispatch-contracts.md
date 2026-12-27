@@ -35,6 +35,13 @@ where their heading says.
 > its answer and not a fault. With no such command, run the tests of the files
 > you change.
 >
+> **Run the tests for what you changed, once.** Run a new test when it should
+> fail and again when it should pass, then once more before you report. Do not
+> re-run tests that passed unless you have changed what they cover since, or
+> you are measuring a suspected flake. When a run fails, read the end of its
+> output, not all of it: pipe it through `tail -n 80`, and widen that only if
+> the failure is not in it.
+>
 > A justified deviation from the brief is welcome; a silent one is not. Declare
 > it and say why.
 >
@@ -100,5 +107,6 @@ A helper that is stuck brings it to the lead, who sees every slice.
 | Re-derive by a different route | The one sweep that survived review was re-derived a second way and reconciled exactly. |
 | Break the guard | A test suite where **5 of 11 tasks** shipped a test that could not fail — caught only by mutation, never by reading a diff. One prompt-injection strip could be deleted whole with 14 tests still green. |
 | Build to the criteria | Until October 2026 an item's acceptance criteria were read only at Gate 7, after the build: no builder's brief carried them, so a slice could pass its own tests and still not be what the person had agreed done was. |
+| Run the tests once | Anthropic's guidance for Opus 5.6 (December 2026) says it runs more checks by default and suggests this line. Bash output was 85% of what helpers read back on December's runs (ALYDAS-1079), and everything read stays in context and is paid for again on every later message. |
 | Ask the advisor once | Helpers called the advisor again mid-work and before reporting; those later calls were $169 of helpers' $353 on five runs (ALYDAS-1061). |
 | Declare deviations | Two deliberate deviations were reviewed and **both ruled correct**. Agents hide what they expect to be punished for. |

@@ -229,6 +229,18 @@ class TestDocsTeachTheFastTestCommand(unittest.TestCase):
         self.assertIn("Your brief names it", contract)
         self.assertIn("Do not run the whole suite", contract)
 
+    def test_the_implementer_contract_caps_test_runs_and_their_output(self):
+        """2026-12-26, from Anthropic's Opus 5.6 guidance: the model runs more
+        checks by default, and Bash output is 85% of what helpers read back
+        (ALYDAS-1079), so a builder runs each test once per change and reads
+        only the end of a failing run's output."""
+        contract = self.flat("references", "dispatch-contracts.md").split("## Implementer contract", 1)[1].split("## Advisor contract", 1)[0]
+        self.assertIn("Run the tests for what you changed, once", contract)
+        self.assertIn("Do not re-run tests that passed", contract)
+        self.assertIn("tail -n 80", contract)
+        why = self.flat("references", "dispatch-contracts.md").split("## Why each clause is here", 1)[1]
+        self.assertIn("Run the tests once", why)
+
     def test_dispatch_puts_the_command_in_the_brief_and_keeps_the_whole_run(self):
         five = self.flat("references", "phases.md").split("## §5 Dispatch", 1)[1].split("## §6", 1)[0]
         self.assertIn("runs only the tests a change can affect", five)
