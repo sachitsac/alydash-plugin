@@ -4295,6 +4295,13 @@ def ui_gate_problems(run):
 # alone (it cuts only the keys it names) and counts it (`ledger_bytes`).
 
 REVIEW_MOST_BYTES = 48 * 1024
+# ALYDAS-1119, S8 (ruling ba9a9e77). The run's own draft of the pull request's
+# What you'll notice, recorded with the review (`review record --notice`) as
+# `review.notice`, because the pull request opens after Gate 8 and the desk
+# draws Gate 8 from the record. At most this many characters, counted in code
+# points as the desk counts its ledger texts; refused past it, never cut. Its
+# own constant, not a row of LEDGER_BOUNDS, whose parity pin reads the desk's.
+REVIEW_NOTICE_MOST = 4_000
 # Gate 8 ruling (Ask fc55dcae, "fold"). An area lists at most this many files:
 # the ones with the most lines changed (added and removed, ties by path), in
 # path order. The rest fold into the area's `more`, their count and totals,
@@ -4324,6 +4331,30 @@ def _review_clean(value):
 
 def _whole(value, low, high):
     return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+
+def notice_problems(notice):
+    """ALYDAS-1119, S8. What is wrong with a What you'll notice draft, as
+    lines; none when the desk can draw it. Pure. It is text within
+    REVIEW_NOTICE_MOST characters, with no control character but tabs and line
+    breaks, holding a `## What you'll notice` section (outside any code fence)
+    whose **Headline:** says something, read as the desk's `readMergeNotes`
+    reads a pull request's description."""
+    if not isinstance(notice, str) or not said(notice):
+        return ["the notice is empty: it is the `## What you'll notice` section, with its **Headline:**"]
+    probs = []
+    if len(notice) > REVIEW_NOTICE_MOST:
+        probs.append(f"the notice is {len(notice):,} characters, over the {REVIEW_NOTICE_MOST:,} it may be: it is "
+                     f"refused rather than cut, so shorten it")
+    found = REVIEW_CONTROL.search(notice)
+    if found:
+        probs.append(f"the notice has a control character in it (U+{ord(found.group(0)):04X}): keep it to plain "
+                     f"text, where only tabs and line breaks may stay")
+    texts = _notes_texts(notice)
+    if texts is None:
+        probs.append("the notice has no `## What you'll notice` heading outside a code block")
+    elif not texts.get("headline"):
+        probs.append("the notice's `## What you'll notice` section has no **Headline:** line that says something")
+    return probs
 
 def review_problems(review, recorded=True):
     """What is wrong with a review, as lines; none when it is well formed.
@@ -4364,6 +4395,8 @@ def review_problems(review, recorded=True):
         if not _whole(value, low, b["lines"]):
             probs.append(f"{where} is not a whole number from {low} to {b['lines']:,}")
 
+    if recorded and "notice" in review:
+        probs.extend(notice_problems(review["notice"]))
     if recorded:
         for key in ("base", "head"):
             # ALYDAS-174, Gate 6, M38. The desk's `reviewCommit` (COMMIT_SHAPE in
@@ -4510,9 +4543,11 @@ def _review_totals(files):
             "testAdded": sum(f["added"] for f in files if f["test"]),
             "testRemoved": sum(f["removed"] for f in files if f["test"])}
 
-def review_record(raw, numstat, ignore, base, head):
+def review_record(raw, numstat, ignore, base, head, notice=None):
     """The record Phase 8 keeps, and None; or None and the lines saying why
-    not. Pure. `raw` is the parsed review.json."""
+    not. Pure. `raw` is the parsed review.json; `notice` the What you'll
+    notice draft's text (ALYDAS-1119, S8), kept as `notice` when given and
+    left out (no key) when not. It counts toward the 48 KB."""
     given = _review_clean(raw)
     probs = review_problems(given, recorded=False)
     if not probs:
@@ -4533,6 +4568,8 @@ def review_record(raw, numstat, ignore, base, head):
                   if given["tests"].get(k) is not None},
         "verdict": given["verdict"],
     }
+    if notice is not None:
+        record["notice"] = _review_clean(notice)
     probs = review_problems(record)
     size = review_bytes(record)
     if size > REVIEW_MOST_BYTES:
@@ -4632,6 +4669,16 @@ def cmd_review(a):
             raw = json.load(f)
     except (OSError, ValueError) as e:
         die(printable(f"review record: {name} is not JSON that can be read ({e}); nothing was recorded"), 2)
+    # ALYDAS-1119, S8. The What you'll notice draft, read whole and checked
+    # with the rest of the record below: refused, never cut.
+    notice = None
+    if a.notice is not None:
+        try:
+            with open(a.notice, encoding="utf-8") as f:
+                notice = f.read()
+        except (OSError, ValueError) as e:
+            die(printable(f"review record: the notice {a.notice} could not be read ({type(e).__name__}); "
+                          f"nothing was recorded"), 2)
     try:
         if git_here("rev-parse", "--is-inside-work-tree").stdout.strip() != "true":
             die(f"review record: {NO_REPO_REASON}, so nothing says what was reviewed", 2)
@@ -4649,11 +4696,13 @@ def cmd_review(a):
         die(f"review record: git could not be run ({type(e).__name__}); nothing was recorded", 2)
     except ValueError as e:
         die(printable(f"review record: {UI_GATE_CONFIG} {e}, so nothing says which files are tests"), 2)
-    record, probs = review_record(raw, parse_numstat(diff.stdout), config["ignore"], base, head)
+    record, probs = review_record(raw, parse_numstat(diff.stdout), config["ignore"], base, head, notice)
     if probs:
         for line in probs:
             print(printable(f"✗ {name}: {line}"), file=sys.stderr)
         die(f"review record: nothing was recorded, because {name} is refused (above)", 2)
+    before = phase_of(run, 8).get("review")
+    dropped = notice is None and isinstance(before, dict) and "notice" in before
     phase_of(run, 8)["review"] = record
     files = sum(len(area["files"]) + area.get("more", {}).get("files", 0) for area in record["areas"])
     blocking = sum(1 for f in record["findings"] if f["blocks"])
@@ -4661,12 +4710,16 @@ def cmd_review(a):
                f"area{'' if len(record['areas']) == 1 else 's'}, {len(record['findings'])} "
                f"finding{'' if len(record['findings']) == 1 else 's'}"
                + (f", {blocking} blocking the merge" if blocking else ", none blocking the merge")
-               + f", at {head[:12]}")
+               + f", at {head[:12]}"
+               + (", with its What you'll notice draft" if notice is not None else ""))
     log_event(path, 8, "review", said_it)
     save(path, run)
     refresh(path)
     beat = beat_the_write(path)
     print(printable(f"review record: {said_it}"))
+    if dropped:
+        print("review record: the What you'll notice draft recorded before was dropped, since this record was "
+              "made without --notice: pass --notice <file> to record it with the review again")
     over_budget(obey_the_write(path, beat))
 
 # ALYDAS-553. Gate 7's browser suite totals: one line that names the suite,
@@ -8321,6 +8374,13 @@ def _ships_keys(body):
 
 def _by_hand_part(body):
     """The By hand part's text, as `readMergeNotes` gives it, or None."""
+    return (_notes_texts(body) or {}).get("byHand")
+
+def _notes_texts(body):
+    """Each labelled part of the `## What you'll notice` section, by its name
+    in NOTES_LABELS, as `readMergeNotes` reads it (the first of a repeated
+    label wins, a part that says nothing is left out), or None when there is
+    no such section outside a code fence."""
     lines = re.split(r"\r?\n", body)
     fenced, start, end = False, -1, len(lines)
     for index, line in enumerate(lines):
@@ -8361,8 +8421,8 @@ def _by_hand_part(body):
             continue
         if current:
             texts[current].append(line)
-    joined = js_trim("\n".join(texts.get("byHand", [])))
-    return joined or None
+    joined = {part: js_trim("\n".join(lines)) for part, lines in texts.items()}
+    return {part: text for part, text in joined.items() if text}
 
 def _by_hand_step(line, ships):
     bullet = STEP_BULLET.match(line)
@@ -8926,6 +8986,9 @@ def main():
                                       "file's lines counted from the merge-base to HEAD and filed into its area, "
                                       "written on Phase 8; Phase 8 does not close or hold without it")
     s.add_argument("action", choices=["record"]); s.add_argument("slug")
+    s.add_argument("--notice", help="record: the run's draft of the pull request's ## What you'll notice section "
+                                    "(measurements/<date>-<slug>-notice.md), kept with the review as review.notice; "
+                                    "a record made without it drops one recorded before")
     s.set_defaults(fn=cmd_review)
 
     s = sub.add_parser("set", help="set one ledger key: holds 2,8|none, budget USD (the desk takes a budget from "

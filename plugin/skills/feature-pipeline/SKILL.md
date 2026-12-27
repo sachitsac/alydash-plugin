@@ -31,7 +31,7 @@ PIPE="${CLAUDE_PLUGIN_ROOT}/skills/feature-pipeline/scripts/pipeline.py"   # pyt
 | 5 | Dispatch, test-first | §5, `references/tdd.md`, `references/dispatch-contracts.md` | `measurements/<date>-<slug>-S<n>-report.md` with red pasted | per wave |
 | 6 | **Gate: break the guards** | `references/gates.md` §2 | `measurements/<date>-<slug>-residuals.md` | yes |
 | 7 | **Gate: goal achieved** | `references/gates.md` §3; a UI run also measures its screens, `references/ui-gate.md` | `measurements/<date>-<slug>-evidence.md` + screenshots, with the browser suite's totals; with a poster, the `evidence` outcome on the run log; on a UI run, `measurements/<date>-<slug>-ui-measure-<screen>-<state>.json` | yes |
-| 8 | **Gate: review the diff** | `references/gates.md` §4; a UI run also runs the UI gate, `references/ui-gate.md` | `measurements/<date>-<slug>-review.md` + `measurements/<date>-<slug>-review.json`, recorded with `review record <slug>`, + fixes; on a UI run, `measurements/<date>-<slug>-ui-gate-report-<screen>.json` | yes |
+| 8 | **Gate: review the diff** | `references/gates.md` §4; a UI run also runs the UI gate, `references/ui-gate.md` | `measurements/<date>-<slug>-review.md` + `measurements/<date>-<slug>-review.json` + `measurements/<date>-<slug>-notice.md`, recorded with `review record <slug> --notice <file>`, + fixes; on a UI run, `measurements/<date>-<slug>-ui-gate-report-<screen>.json` | yes |
 | 9 | Finish | §9 | `handoffs/<date>-<slug>-resume.md`, PR text if the repo uses PRs | yes |
 
 **Every helper asks the advisor once.** Every subagent a run sends, of any
@@ -259,6 +259,7 @@ Gate 8 writes `measurements/<date>-<slug>-review.json` beside the prose review,
 and records it for the desk:
 
 - `review record <slug>`: checks the file, runs only while Phase 8 is running or held; counts each changed file's lines with git's numstat over `<base>...HEAD` (the merge-base with origin's default branch, as GitHub's compare does, a rename once under its new path with only its changed lines), files each into the first area whose pattern matches it (or "Other", never dropped), marks the tests by the UI gate's own patterns, and writes the result on Phase 8 as `review`. Exit 2, nothing written, for a file that is not well formed or a record over 48 KB: it is refused, never cut. Phase 8 and `hold <slug> 8` refuse to close without a well-formed record made at HEAD: after a fix commit or an amend, record it again.
+- `review record <slug> --notice <file>`: also keeps the run's draft of the pull request's `## What you'll notice` section (`measurements/<date>-<slug>-notice.md`) as the record's `notice`, which the desk shows at Gate 8 since the pull request opens after it; Finish's description opens with the same file's section. Exit 2, nothing written, for a draft with no such heading, no **Headline:**, or over 4,000 characters. A record made without `--notice` drops a draft recorded before and says so.
 
 The file's shape and bounds: `references/gates.md` § Gate 4.
 
@@ -303,8 +304,9 @@ on the desk, see exits 4 and 5 below), and no later phase starts until it is
 answered. A holding phase is not skipped by hand either: `phase <n> skipped
 --note` refuses it too, and only `--force "<reason>"`, the person's ruling,
 skips it, recorded on the board. At Gate 8 the review record must be made at
-HEAD: after a send-back and a fix commit, run `review record <slug>` again
-before holding, or the hold and the close refuse.
+HEAD: after a send-back and a fix commit, run `review record <slug> --notice
+<file>` again before holding, or the hold and the close refuse (without
+`--notice` the What you'll notice draft is dropped).
 
 When the phase's work is written (its plain line and artifacts; for Phase 2 the
 verdict and one `--option` per variant), start the hold with Claude Code's

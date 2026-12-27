@@ -213,9 +213,13 @@ fix-now / defer by consequence. Fixes are new code: red first, then re-run
 Gate 6 over them. Where a finding invalidates earlier evidence, amend the
 evidence doc. Write `measurements/<date>-<slug>-review.md`, and beside it
 `measurements/<date>-<slug>-review.json` (its shape: `gates.md` § Gate 4),
-then run `review record <slug>`: Phase 8 does not close or hold without the
-record, made at HEAD, which is what the desk draws Gate 8 from (after a
-send-back and a fix commit, record it again before the next hold). Gate 8 holds by default
+and the draft of the pull request's `## What you'll notice` section in
+`measurements/<date>-<slug>-notice.md`, then run
+`review record <slug> --notice <root>/measurements/<date>-<slug>-notice.md`:
+Phase 8 does not close or hold without the record, made at HEAD, which is
+what the desk draws Gate 8 from, the draft included (after a send-back and a
+fix commit, record it again, with `--notice`, before the next hold: a record
+without it drops the draft). Gate 8 holds by default
 (`init`'s `--hold` is `2,8` unless it says otherwise), so close it with
 `hold <slug> 8`: the person reviews the delivery on the desk's Review the
 delivery sheet, opened from Waiting on you, and approves or sends it back
@@ -258,7 +262,12 @@ description for a reviewer who was not here. When the repo has
 every one, screenshot included. Otherwise cover what changes for a user and the
 evidence, the decisions with their why, what Gate 8 found and what stays
 open, what must happen by hand. On a run that reports to a desk the
-description opens with the `## What you'll notice` section and carries a
+description opens with the `## What you'll notice` section, copied from
+`measurements/<date>-<slug>-notice.md`, the draft Gate 8 recorded with the
+review, unchanged, so what was approved is what ships (a change to the draft
+after Gate 8 is a change to what was approved: reopen Phase 8 with
+`phase <slug> 8 start`, record the review again with `--notice`, and hold
+again), and carries a
 `Ships:` line whether or not the repo has a template, deferrals are proposed
 as items, and each by-hand step is written under **By hand:** in What you'll
 notice (Before merging, After the deploy, or After the deploy, check, with

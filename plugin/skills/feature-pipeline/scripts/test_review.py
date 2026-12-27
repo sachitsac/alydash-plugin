@@ -891,6 +891,179 @@ class TestTheBeatCarriesTheReview(ReviewCase):
                             f"the pipeline takes what the desk refuses: {refusal}")
 
 
+NOTICE = "2026-09-13-scratch-notice.md"
+
+
+def a_notice(headline="Gate 8 shows the run's own What you'll notice", **parts):
+    """A draft of the pull request's What you'll notice section, as Gate 8 writes it."""
+    lines = ["## What you'll notice", ""]
+    if headline is not None:
+        lines += [f"**Headline:** {headline}", ""]
+    for label, text in (("What's new", parts.get("new", "The review shows the draft beside the criteria.")),
+                        ("How to try it", "Open a run held at Gate 8."),
+                        ("What isn't done yet", "Nothing."),
+                        ("By hand", "None.")):
+        lines += [f"**{label}:** {text}", ""]
+    return "\n".join(lines)
+
+
+class TestReviewRecordNotice(ReviewCase):
+    """ALYDAS-1119, S8 (ruling ba9a9e77). `review record <slug> --notice
+    <file>` keeps the run's draft of What you'll notice with the review, as
+    Phase 8's `review.notice`, which the beat carries to the desk: the pull
+    request opens after Gate 8, so the desk draws the draft from the record."""
+
+    def notice_file(self, text):
+        self.write(os.path.join("docs", "measurements", NOTICE), text)
+        return os.path.join(self.tmp.name, "docs", "measurements", NOTICE)
+
+    def record_with(self, text, env=None):
+        self.review_file(a_review())
+        return self.run_pipeline("review", "record", "scratch", "--notice", self.notice_file(text), env=env)
+
+    def test_a_notice_is_kept_on_phase_8_and_reaches_the_desk_in_the_beat(self):
+        self.ready()
+        with Listener() as desk:
+            out = self.record_with(a_notice() + "\n\n", env={URL_VARIABLE: desk.url, TOKEN_VARIABLE: "t0k3n"})
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            body = desk.bodies()[-1]
+        self.assertEqual(self.recorded()["notice"], a_notice().strip())
+        phases = {p["n"]: p for p in body["ledger"]["phases"]}
+        self.assertEqual(phases[8]["review"]["notice"], a_notice().strip())
+        self.assertEqual(phases[8]["review"], self.recorded())
+        self.assertIn("with its What you'll notice draft", out.stdout)
+
+    def test_a_record_without_notice_sends_no_notice_key(self):
+        self.ready()
+        self.review_file(a_review())
+        with Listener() as desk:
+            out = self.run_pipeline("review", "record", "scratch", env={URL_VARIABLE: desk.url, TOKEN_VARIABLE: "t0k3n"})
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            body = desk.bodies()[-1]
+        self.assertNotIn("notice", self.recorded())
+        phases = {p["n"]: p for p in body["ledger"]["phases"]}
+        self.assertNotIn("notice", phases[8]["review"])
+        self.assertNotIn("dropped", out.stdout)
+
+    def test_recording_again_without_notice_drops_it_and_says_so(self):
+        self.ready()
+        self.assertEqual(self.record_with(a_notice()).returncode, 0)
+        self.assertIn("notice", self.recorded())
+        out = self.record(a_review(verdict="Nothing blocks the merge."))
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertNotIn("notice", self.recorded())
+        self.assertEqual(self.recorded()["verdict"], "Nothing blocks the merge.")
+        said = [line for line in out.stdout.splitlines() if "dropped" in line]
+        self.assertEqual(len(said), 1, out.stdout)
+        self.assertIn("--notice", said[0])
+
+    def test_recording_again_with_notice_replaces_it_and_drops_nothing(self):
+        self.ready()
+        self.assertEqual(self.record_with(a_notice()).returncode, 0)
+        out = self.record_with(a_notice(headline="A second headline"))
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("**Headline:** A second headline", self.recorded()["notice"])
+        self.assertNotIn("dropped", out.stdout)
+
+    def refused(self, text, *named):
+        self.ready()
+        self.assertEqual(self.record_with(a_notice()).returncode, 0)
+        before = json.dumps(self.board(), sort_keys=True)
+        out = self.record_with(text)
+        self.assertRefusedWhole(out, *named)
+        self.assertEqual(json.dumps(self.board(), sort_keys=True), before, "a refused notice changed the ledger")
+        self.assertEqual(self.recorded()["notice"], a_notice().strip(), "the notice recorded before was lost")
+
+    def test_a_file_with_no_heading_is_refused_and_nothing_is_written(self):
+        self.refused(a_notice().replace("## What you'll notice", "## What changed"), "no `## What you'll notice` heading")
+
+    def test_a_heading_only_inside_a_code_fence_is_refused(self):
+        self.refused("```\n" + a_notice() + "\n```\n", "no `## What you'll notice` heading")
+
+    def test_a_section_with_no_headline_is_refused(self):
+        self.refused(a_notice(headline=None), "no **Headline:** line")
+
+    def test_a_headline_with_nothing_after_it_is_refused(self):
+        self.refused(a_notice(headline=""), "no **Headline:** line")
+
+    def test_a_headline_outside_the_section_is_refused(self):
+        text = "**Headline:** Before the section\n\n" + a_notice(headline=None)
+        self.refused(text, "no **Headline:** line")
+
+    def test_a_headline_only_inside_a_code_fence_in_the_section_is_refused(self):
+        text = a_notice(headline=None).replace("**What's new:**", "```\n**Headline:** fenced\n```\n\n**What's new:**")
+        self.refused(text, "no **Headline:** line")
+
+    def test_a_notice_of_4001_characters_is_refused_whole_and_nothing_is_written(self):
+        base = a_notice(new="").strip()
+        text = base.replace("**What's new:** ", "**What's new:** " + "x" * (4_001 - len(base)))
+        self.assertEqual(len(text.strip()), 4_001)
+        self.refused(text + "\n", "4,001 characters", "4,000")
+
+    def test_a_notice_of_4000_characters_is_taken(self):
+        self.ready()
+        base = a_notice(new="").strip()
+        text = base.replace("**What's new:** ", "**What's new:** " + "x" * (4_000 - len(base)))
+        self.assertEqual(len(text.strip()), 4_000)
+        out = self.record_with(text + "\n")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(len(self.recorded()["notice"]), 4_000)
+
+    def test_a_notice_of_4000_code_points_is_taken_though_it_is_more_utf16_units(self):
+        # ALYDAS-1119, Gate 6. The desk counts code points (heartbeat-body's
+        # REVIEW_NOTICE_MAX), so two emoji are two characters here as well, not
+        # four UTF-16 units: a count in units refused this one before this case.
+        self.ready()
+        base = a_notice(new="").strip()
+        text = base.replace("**What's new:** ", "**What's new:** " + "x" * (3_998 - len(base)) + "\U0001F600\U0001F600")
+        self.assertEqual(len(text.strip()), 4_000)
+        self.assertEqual(len(text.strip().encode("utf-16-le")) // 2, 4_002)
+        out = self.record_with(text + "\n")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(self.recorded()["notice"], text.strip())
+
+    def test_a_notice_with_a_control_character_is_refused(self):
+        self.refused(a_notice(new="Ship\x1b it"), "control character", "U+001B")
+
+    def test_a_notice_file_that_cannot_be_read_is_refused(self):
+        self.ready()
+        self.review_file(a_review())
+        out = self.run_pipeline("review", "record", "scratch", "--notice", os.path.join(self.tmp.name, "missing.md"))
+        self.assertRefusedWhole(out, "could not be read")
+        self.assertNotIn("review", self.board()["phases"][8])
+
+    def test_a_record_near_48_kb_with_a_notice_past_it_is_refused(self):
+        """The notice counts toward the 48 KB, so a record the beat would
+        leave off is never written."""
+        self.ready()
+        raw, _ = at_the_cap(pipeline.REVIEW_MOST_BYTES - 200)
+        self.review_file(raw)
+        out = self.run_pipeline("review", "record", "scratch", "--notice", self.notice_file(a_notice()))
+        self.assertRefusedWhole(out, "over the 49,152 bytes")
+        self.assertNotIn("review", self.board()["phases"][8])
+
+    def test_a_notice_spoiled_on_the_ledger_leaves_the_review_off_the_beat(self):
+        self.ready()
+        self.assertEqual(self.record_with(a_notice()).returncode, 0)
+        for spoiled in ("x" * 4_001, "no heading", 7, "## What you'll notice\n\n**Headline:** a\x07b"):
+            with self.subTest(notice=str(spoiled)[:20]):
+                run = self.board()
+                run["phases"][8]["review"]["notice"] = spoiled
+                self.assertTrue(pipeline.review_problems(run["phases"][8]["review"]))
+                self.assertIsNone(pipeline.beat_ledger(run)["phases"][8].get("review"))
+
+    def test_the_desk_takes_a_review_with_its_notice(self):
+        """The desk's own `heartbeatRefusal` takes the beat as recorded: a desk
+        before S5 passes the extra key (its review is a loose object), and S5's
+        desk bounds it at 4,000."""
+        self.ready()
+        with Listener() as desk:
+            out = self.record_with(a_notice(), env={URL_VARIABLE: desk.url, TOKEN_VARIABLE: "t0k3n"})
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            body = desk.bodies()[-1]
+        self.assertEqual(desk_refusals(self, [body]), [None])
+
+
 class TestTrimLeavesTheReview(unittest.TestCase):
     """Gate 4, correction 6. `trim_ledger` leaves `review` whole, and counts
     it, with its budget unchanged: both directions."""

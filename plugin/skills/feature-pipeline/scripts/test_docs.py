@@ -453,6 +453,18 @@ class TestDocsTeachTheUiGate(unittest.TestCase):
         self.assertIn("`more{files, added, removed, testAdded, testRemoved}`", body)
         self.assertIn("ties by path", body)
 
+    def test_the_notice_s_bound_in_the_docs_is_the_script_s(self):
+        """ALYDAS-1119, S8. The What you'll notice draft's bound where SKILL.md
+        and gates.md name it, read off `REVIEW_NOTICE_MOST`, and the flag
+        phases.md tells Gate 8 to pass."""
+        for parts in (("SKILL.md",), ("references", "gates.md")):
+            with self.subTest(doc="/".join(parts)):
+                body = " ".join(read(*parts).split())
+                self.assertEqual(re.findall(r"over ([0-9,]+) characters", body),
+                                 [f"{pipeline.REVIEW_NOTICE_MOST:,}"])
+        phases = " ".join(read("references", "phases.md").split())
+        self.assertIn("review record <slug> --notice <root>/measurements/<date>-<slug>-notice.md", phases)
+
     def test_skill_md_names_init_s_default_holds(self):
         """ALYDAS-174, Gate 6, M43."""
         found = re.search(r"--hold [0-9,]+ .*# .*?default ([0-9,]+),", read("SKILL.md"))

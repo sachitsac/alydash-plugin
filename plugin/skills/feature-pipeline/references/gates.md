@@ -402,7 +402,7 @@ review writes today.
 `measurements/<date>-<slug>-review.json`, then record it:
 
 ```
-python3 "$PIPE" review record <slug>
+python3 "$PIPE" review record <slug> --notice <root>/measurements/<date>-<slug>-notice.md
 ```
 
 The file holds what only the reviewer knows; the script adds the rest:
@@ -448,6 +448,23 @@ the record on the ledger; this check is what makes it stale, and it covers a
 phase reopened by hand too. So record it again after a fix pass, and the
 counts are the ones merged. `phase <slug> 8 done --force "<reason>"` closes
 over a stale record anyway, recorded on the board.
+
+**The What you'll notice draft rides the record.** The pull request opens
+after Gate 8, so the desk shows the person the run's own draft of its
+`## What you'll notice` section while the gate holds. Write it to
+`<root>/measurements/<date>-<slug>-notice.md` (the section as the pull request
+will open with it: Headline, What's new, How to try it, What isn't done yet,
+Button, Screenshot and By hand, each as a bold label) and pass it with
+`--notice`. `review record` keeps the file's text, trimmed, as the record's
+`notice`, beside the parts above, and the heartbeat carries it with the
+review. The file must hold a `## What you'll notice` heading outside any code
+block, with a **Headline:** line in that section that says something, and no
+control character but tabs and line breaks; a draft without them, or over
+4,000 characters, is refused whole (exit 2, the ledger untouched), never cut. The
+notice counts toward the record's 48 KB. A record made without `--notice`
+has no `notice` and sends none, and drops one recorded before, with a line
+saying so: so every record again, after a fix pass or a send-back, passes
+`--notice` again, with the draft brought up to date.
 
 **Gate 8 holds by default.** `init` holds at Phases 2 and 8 unless `--hold`
 says otherwise, so once the record and the result are written, close the
