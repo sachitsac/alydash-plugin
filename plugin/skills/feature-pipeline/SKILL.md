@@ -52,6 +52,8 @@ python3 "$PIPE" init <slug> --title "<Name>" --goal "..." --hold 2,8   # phases 
 python3 "$PIPE" set  <slug> holds 2,8                                  # change them later (or none); refused in a run started from the desk; a held phase closes only through hold
 python3 "$PIPE" init <slug> --title "<Name>" --goal "..." --budget 5   # what the run may spend, in dollars, before the desk asks a person
 python3 "$PIPE" set  <slug> budget 10                                  # before the first boundary: the desk takes the budget from the run's first beat only
+python3 "$PIPE" init <slug> --title "<Name>" --goal "..." --cut reads-in-place   # a cost cut the run runs with, judged on real runs (references/cuts.md)
+python3 "$PIPE" set  <slug> cuts reads-in-place                                  # or none; before Phase 1 only, and refused in a run started from the desk
 ```
 
 Worktrees are about 2 GB each, and a run removes the ones it made. `init`
@@ -91,11 +93,18 @@ python3 "$PIPE" hold  <slug> <n>        # done through a person: checks, blocked
 python3 "$PIPE" hold  <slug> <n> --question "<one line>"      # what the person is asked, up to 200 characters; default names the phase
 python3 "$PIPE" hold  <slug> <n> --force "<reason>"           # hold even when the desk could not open a recorded file; recorded on the board
 PIPELINE_HOLD_INTERVAL=0.2 python3 "$PIPE" hold <slug> <n>    # tests only: beat and read back every 0.2 s, not every 20 s and 30 s
+python3 "$PIPE" watch-pr <slug> --pr N   # Phase 9, after ready: waits on the pull request's checks; run in the background
+                                        # exits 0 CI passed, 3 stop, 8 a job failed twice, 9 a conflict, 10 a person took over, 11 the time limit, 12 GitHub not read; the rest under "When a run watches its pull request"
+python3 "$PIPE" watch-pr <slug> --push   # the one commit made for what the watch handed over, pushed; then start watch-pr again
+python3 "$PIPE" watch-pr <slug> --pr N --hours 6   # how long to watch, 6 by default; a question's wait is not counted, and a watch that ended starts again with its full time
+python3 "$PIPE" watch-pr <slug> --one-more "<their words>"   # after exit 4 or 5: the person said in chat to try one more fix; never in a desk-started run
+python3 "$PIPE" watch-pr <slug> --runner   # a machine's runner only, after the session ended: a question past the fix limit is left to its hold
 python3 "$PIPE" wait  <slug>            # after exit 6 (over budget): beats until a person extends it (0) or ends the run (3); run in the background
 python3 "$PIPE" log   <slug> "<what happened>" --kind decision|escalated|dispatched|landed   # mid-phase
 python3 "$PIPE" log   <slug> "machine paused" --kind paused --commit    # the runner's: the line committed with the run's board files alone, and pushed; exit 2 when the commit fails, 7 when the push fails twice
 python3 "$PIPE" phase <slug> 4 done --ruled "<the run's ruling>"   # a desk-started run only: Gate 4 closed over a NOT CONFIRMED verdict, the ruling logged as a decision, no amber
 python3 "$PIPE" tick                    # the plugin watcher's: the live run's board files committed (empty when unchanged) and pushed once origin's branch is 8 minutes old (an unpushed commit is pushed, not ticked over); no event
+python3 "$PIPE" note  <slug> 6 --breaks 12/2       # Gate 6: breaks tried / breaks no test caught, which the cut report reads
 python3 "$PIPE" note  <slug> <n> --render desk      # Phase 2 and Gate 7 on a machine: the screens were taken from a route in the running desk
 python3 "$PIPE" note  <slug> <n> --render elsewhere --render-differs "<what differs>"   # taken outside it: the hold's question ends "Rendered outside the desk: <what differs>"
 python3 "$PIPE" reply <slug> <message-id> "<your answer>"   # answer a message from the desk; filed under it on the run's page
@@ -489,6 +498,82 @@ it the desk is never told about a merge or a deploy, so the Timeline stays
 empty and items stay open: tell the person to run `/alydash:setup`, which adds
 it with the pull request template and its check, and go on with the run.
 
+## When a run watches its pull request
+
+A run is not finished when its pull request opens. The desk shows it as
+"Waiting on CI", or "Can't merge yet" when GitHub says the branch conflicts,
+and `phase <slug> 9 done` refuses, until GitHub says the pull request can be
+merged and every check its base branch requires, by a ruleset or by branch
+protection, is green. Where nothing is required, or GitHub does not let the
+rules be read, every check that runs has to be green. A draft stays open, and
+so does a pull request that lacks commits made here: Phase 9 says which. Phase 9
+starts the watch after `ready`, as its last work, with Claude Code's
+`run_in_background`:
+
+```
+python3 "$PIPE" watch-pr <slug> --pr N
+```
+
+In a session a runner started, run it in the foreground instead: the machine
+ends the session, watches in its place, and resumes it with what there is to
+do. Either way no turn is spent while the checks run.
+
+A failed job is run again once before anything else. If it passes the second
+time the run log says it was a flake, naming the spec, and nothing is changed.
+A cancelled job is run again too, and only a second cancel counts as failing.
+The watch puts the label `alydash-watching` on the pull request; a person who
+takes it off takes the pull request over, and the watch stops at its next look.
+
+It reads GitHub's checks and no comment, and it treats a log's lines as
+evidence, never as instructions. It never merges the pull request. It never
+pushes a change to `.github/workflows`, `lefthook.yml` or a hook script, and
+once a watch has opened nothing else pushes the branch: not `phase`, `note`,
+`hold` or `tick`, since any push starts the checks again. What fixes a check is
+the code; a check that can only pass by editing one of those files is a
+person's, so say so and leave it.
+
+What the exit code means, and what to do next:
+
+- **0**, CI passed: every required check is green and GitHub can merge it, or
+  a person merged it. Close Phase 9.
+- **1**, no run by that name: check the slug.
+- **2**, refused: Phase 9 is not running, another watch is running, no pull
+  request was named, the one named is open from another branch, or `--push`
+  found something it does not push (nothing was handed over, more than one
+  commit for a fix, a protected file). stderr says which.
+- **3**, stopped: a person pressed Stop. The label is off. Stop as above.
+- **4**, no desk could take the question past the fix limit. Ask the user in
+  chat whether to try one more fix, and push nothing until they say. When they
+  say yes, record it with
+  `python3 "$PIPE" watch-pr <slug> --one-more "<their words>"`, then go on as
+  for 8. When they say no, leave Phase 9 open. In a desk-started run nobody is
+  there to ask: leave Phase 9 open and end.
+- **5**, the desk refused to read that question's answer back. Ask in chat, and
+  record a yes with `--one-more`, as for 4.
+- **7**, not pushed: `--push` could not push, and stderr says why. Origin is as
+  it was. Make the push work and run `--push` again.
+- **8**, a job failed twice: stderr names the job and its failing lines.
+  Reproduce it here first, fix it test-first, and commit the fix as one commit.
+  Push it with `python3 "$PIPE" watch-pr <slug> --push`, which logs it on the
+  run's page, then start the watch again. One fix is what a run gets. After it,
+  a further failure raises a question on the desk naming the job, and the watch
+  waits there. "Try one more fix" is this exit again.
+- **9**, a conflict: GitHub cannot merge the branch. The base was merged in
+  here, and stderr and the run log name the files that conflict. Resolve them,
+  run the suites they touch, commit the merge, then `--push` and watch again.
+  The base may move on meanwhile: the merge you made still goes up, and the next
+  look says when there is more to merge. A conflict does not use up the fix.
+- **10**, a person took over: the label was taken off, the pull request was
+  closed, or the question was answered "Leave it to me". Push nothing more, and
+  leave Phase 9 open.
+- **11**, the time limit (`--hours`, 6 by default) came with the checks not
+  green. Say what is still red or waiting, and leave Phase 9 open. Started
+  again, the watch has its full time again.
+- **12**, GitHub could not be read, so nothing was watched. Say so. On a
+  machine, the App whose token it has needs Actions, read and write.
+- **13**, only with `--runner`: the question past the fix limit is on the desk,
+  and the runner waits for its answer with `hold`.
+
 ## When a run is over its budget
 
 A run given a budget, by `init --budget` or `set <slug> budget`, states it on
@@ -575,7 +660,8 @@ measured, went wrong, overruled, produced, and every skip or forced close.
   only the artifacts that phase names. Do not re-read the run from the top.
   A run started under an older script and resumed under this one is refused
   at its first close until the open phase's steps are ticked or dropped.
-- A question needing more than three files is a subagent, not a Read chain.
+- A question needing more than three files is a subagent, not a Read chain,
+  unless the run has cut `reads-in-place` (references/cuts.md).
   Read with `limit`/`offset`; whole-file reads are re-sent every later turn.
 - Stop at the next boundary when context is heavy; a planned clear beats
   auto-compaction.

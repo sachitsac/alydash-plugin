@@ -121,6 +121,12 @@ python3 "$PIPE" note <slug> 6 --plain "<how many guards caught the break, in pla
         --summary "12 of 12 mutations caught"
 ```
 
+Record the count too, with `note <slug> 6 --breaks <tried>/<missed>`
+(`--breaks 12/0` above): tried = breaks tried, and
+missed = breaks the tests as they stood at the start of Gate 6 did not catch,
+counted before any fix pass. A guard added during the gate does not lower it.
+The cut report reads it to judge a cost cut (`cuts.md`).
+
 ---
 
 ## Gate 3 — Goal achieved (Phase 7)
@@ -216,6 +222,25 @@ alydash, `pnpm e2e:all --parts-of <spec files>`); the line then says which
 parts ran, and the evidence doc says the whole suite is CI's. A run whose pull
 request CI does not run the whole suite on runs all of it.
 
+### Run the smaller desks
+
+A repository whose app is also built with some of its modules left out has a
+script for that, `desks:smaller` in its `package.json`. Run it on the final
+tree and paste its last line in the evidence doc:
+
+```
+Smaller desks (pnpm desks:smaller at <sha>): 7 passed, 0 failed
+```
+
+A test that leans on a module those desks do not have passes on the whole desk
+and fails there, and CI is a slow place to learn it. It can take an hour (in
+alydash about 50 minutes on a shared 4-core machine), longer than one command
+may run in the foreground: start it on its own, its output to a file, and wait
+on the file with commands that end, never by ending the turn. `phase <slug> 7 done`
+refuses, in a repository with the script, an evidence doc without the line, one
+with a failure, one where only some of them ran, and one whose commit is older
+than a change outside the run's own documents.
+
 ### The failure this exists to catch
 
 Every task complete, every script and config still looking live and correct —
@@ -228,6 +253,7 @@ list, the diff, or the test suite said so. Only loading the page did.
 - [ ] Checked in a real browser, not a test harness or a mock
 - [ ] Screenshot captured for each surface
 - [ ] Browser suite run on the final tree, its totals pasted under a `Browser suite (` line, or `no browser suite` written
+- [ ] Smaller desks run on the final tree, in a repository with `desks:smaller`, and their line pasted
 - [ ] Console read — no errors, and no silence where a call should have logged
 - [ ] Network confirms the request fired and the row was written
 - [ ] Feature reachable by a user who wasn't told where it is — flags on, routes wired, entry point present

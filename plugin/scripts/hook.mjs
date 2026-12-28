@@ -110,6 +110,7 @@ import { REPLY_PATH, heldSecrets, repliedFile, turnReplies } from './lib/reply.m
 import { repoOf } from './lib/repo.mjs';
 import { endRecord, leavesOpen, leftForWrapUp } from './lib/carry-on.mjs';
 import { PIPELINE_SCRIPT, heldPhase } from './lib/runner.mjs';
+import { refusedWhileWatching, watchOpen } from './lib/pr-watch.mjs';
 import { notSetUp, notSetUpNotice } from './lib/setup-state.mjs';
 import {
   DISCONNECTED_NOTICE,
@@ -640,10 +641,28 @@ async function flush(flushFile, subagents) {
   reportRefusal(await post(entry.desk, entry.token, { ...pulseBody(state, null, { told: true }), builders }));
 }
 
+// Whether the checkout `cwd` is in has a run with an open watch on its branch.
+async function watchOpenIn(cwd) {
+  const top = await git(cwd, ['rev-parse', '--show-toplevel']);
+  if (top === null) return false;
+  const { ledgersIn } = await import('./runner.mjs');
+  return watchOpen(ledgersIn(top), await branchOf(cwd));
+}
+
 async function hook(env) {
   const input = JSON.parse(readFileSync(0, 'utf8'));
   const event = input?.hook_event_name;
   if (!EVENTS.has(event)) return;
+  // ALYDAS-1049, S3. While the run watches its pull request, a push or a merge
+  // typed by hand is refused, whatever this session is connected to. The
+  // ledger is read only for a command that is one of the two.
+  if (event === 'PreToolUse' && input.tool_name === 'Bash') {
+    const why = refusedWhileWatching(input.tool_input?.command);
+    if (why !== null && (await watchOpenIn(typeof input.cwd === 'string' && input.cwd !== '' ? input.cwd : process.cwd()))) {
+      print({ hookSpecificOutput: { hookEventName: event, permissionDecision: 'deny', permissionDecisionReason: why } }, []);
+      return;
+    }
+  }
   const dataDir = (env.CLAUDE_PLUGIN_DATA ?? '').trim();
   if (dataDir === '') return;
   const hasCredentials = existsSync(join(dataDir, CREDENTIALS_FILE));

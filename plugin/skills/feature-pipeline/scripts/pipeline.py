@@ -27,6 +27,8 @@ the JSON and never hand-edited.
   pipeline.py render <slug>                      (writes the board HTML)
   pipeline.py hold   <slug> <n> [--question Q]    (phase n done through a person on the desk: blocked, asked, waits)
   pipeline.py status <slug> [n]                  (the boundary block to paste)
+  pipeline.py watch-pr <slug> --pr N             (Phase 9, after ready: wait on the pull request's checks; exits when there is something to do)
+  pipeline.py watch-pr <slug> --push             (the one push while it watches: one commit, never a workflow or a hook)
   pipeline.py tick                               (a desk-started run's board files to origin once origin's branch is 8 minutes old; no event)
   pipeline.py check  <slug> <n>                  (artifact checks for closing phase n)
   pipeline.py propose  <slug> --plan <file.json>   (a proposal and its screenshots, read from disk, with the run's desk credential)
@@ -50,9 +52,13 @@ nothing either, and hold and wait exit 4 there.
 
 Python 3.9+, stdlib only.
 """
-import argparse, base64, datetime as dt, glob, hashlib, json, os, posixpath, re, shlex, stat, subprocess, sys, tempfile, time, unicodedata, urllib.error, urllib.parse, urllib.request
+import argparse, base64, datetime as dt, fcntl, glob, hashlib, json, os, posixpath, re, shlex, stat, subprocess, sys, tempfile, time, unicodedata, urllib.error, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import watch_rules  # noqa: E402  (beside this file, wherever it is run from)
+
 TEMPLATE = os.path.join(HERE, "..", "assets", "board.html")
 
 PHASES = [
@@ -277,6 +283,84 @@ def run_holds(run):
 def holds_words(holds):
     return "none" if not holds else ", ".join(f"Phase {h}" for h in holds)
 
+# ---------- ALYDAS-1156, S1: cost cuts ----------
+#
+# A cut changes one instruction of the skill for a run, so its cost can be
+# judged against runs without it (`pnpm cuts:report` in alydash,
+# references/cuts.md). A run names its cuts at `init --cut`, and before Phase 1
+# with `set <slug> cuts`; the ledger's `cuts` is their ids, [] when none, and no
+# key on a run from before. `phases` are those whose start prints `instead`.
+CUTS = {
+    "reads-in-place": {
+        "title": "Builders read a handful of files themselves",
+        "phases": [1, 3, 5],
+        "instead": "Read up to about ten files yourself, with limit and offset; send a subagent only for a "
+                   "sweep wider than that.",
+    },
+}
+# The desk's bounds for one entry of a beat's `cuts`, CUT_BOUNDS and CUT_ID in
+# packages/modules/runs/src/heartbeat-body.ts: an id of this shape, and a title
+# of 1 to 80 characters. The desk refuses an id named twice in one beat. A hand
+# copy, pinned to the desk's by test_heartbeat; test_cuts holds CUTS to it.
+CUT_BOUNDS = {"id": 40, "title": 80}
+CUT_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+
+def parse_cuts(text):
+    """`reads-in-place`, `a,b` or `none` as a list of cut ids, each once, in
+    the order given. An id that is not in CUTS raises ValueError naming the
+    ones there are."""
+    text = (text or "").strip()
+    if text.lower() == NO_HOLDS:
+        return []
+    found = []
+    for part in text.split(","):
+        part = part.strip()
+        if part not in CUTS:
+            raise ValueError(f"there is no cut {part!r}; the cuts are: {', '.join(sorted(CUTS))}, or none")
+        if part not in found:
+            found.append(part)
+    return found
+
+def cut_argument(text):
+    """`init --cut`, refused by argparse (exit 2) when it names no cut."""
+    try:
+        return parse_cuts(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e))
+
+def run_cuts(run):
+    """The ids of the cuts this run has, each one in CUTS, in ledger order.
+    None for a ledger without the key (a run from before cuts)."""
+    if "cuts" not in run:
+        return None
+    cuts = run.get("cuts")
+    return [c for c in dict.fromkeys(cuts) if isinstance(c, str) and c in CUTS] if isinstance(cuts, list) else []
+
+def cuts_words(cuts):
+    return "none" if not cuts else ", ".join(cuts)
+
+def beat_cuts(run):
+    """The beat's `cuts`: `[{id, title}]`, or None to send no key. Within the
+    desk's bounds because CUTS is (test_cuts holds every entry to CUT_BOUNDS
+    and CUT_ID, and the table to HEARTBEAT_BOUNDS["cuts"]), and run_cuts keeps
+    each id in CUTS once."""
+    cuts = run_cuts(run)
+    if cuts is None:
+        return None
+    out = [{"id": c, "title": plain(CUTS[c]["title"], None)} for c in cuts]
+    return [entry for entry in out if entry["title"]]
+
+def parse_breaks(text):
+    """`note 6 --breaks <tried>/<missed>`: two whole numbers, missed at most
+    tried, as {"tried", "missed"}. Raises ValueError saying what it takes."""
+    found = re.fullmatch(r"\s*([0-9]+)\s*/\s*([0-9]+)\s*", text or "")
+    if found is None:
+        raise ValueError(f"--breaks takes <tried>/<missed>, two whole numbers like 12/2; got {text!r}")
+    tried, missed = int(found.group(1)), int(found.group(2))
+    if missed > tried:
+        raise ValueError(f"--breaks {text.strip()}: {missed} missed is more than the {tried} tried")
+    return {"tried": tried, "missed": missed}
+
 # ---------- helpers ----------
 
 def now_iso():
@@ -460,7 +544,8 @@ def try_push():
         except NotPushed as e:
             branch = e.branch
             raise
-        if not branch:
+        # ALYDAS-1049. Once a watch has opened, only `watch-pr --push` pushes.
+        if not branch or watch_keeps_origin():
             return None
         sha = head_commit()
         out = git_here("push", "origin", f"HEAD:refs/heads/{branch}", timeout=PUSH_TIMEOUT_S)
@@ -1096,11 +1181,16 @@ def forced_by_hand(p):
         return bool(hold.get("forced_over"))
     return bool(p.get("forced"))
 
+# The ledger this command named, for `watch_keeps_origin`.
+_ledger = None
+
 def find_run(slug, root=None):
+    global _ledger
     root = root or "docs/superpowers"
     cands = sorted(glob.glob(os.path.join(root, "boards", f"*-{slug}.json")))
     if not cands:
         die(f"no run named {slug!r} under {root}/boards (run init first)")
+    _ledger = cands[-1]
     return cands[-1]
 
 def load(path):
@@ -1108,11 +1198,17 @@ def load(path):
         return json.load(f)
 
 def save(path, run):
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(run, f, indent=1, ensure_ascii=False)
-        f.write("\n")
-    os.replace(tmp, path)
+    # A name of this process's own: a watch or a hold saves beside the session.
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(run, f, indent=1, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
 
 def events_path(path):
     return path[:-5] + ".events.jsonl"
@@ -1197,6 +1293,8 @@ def cmd_init(a):
         "phases": [], "deferred": [], "events": [], "telemetry": {},
         # ALYDAS-175, S5. The phases that wait for a person's review.
         "holds": list(a.hold),
+        # ALYDAS-1156, S1. The cost cuts this run runs with, [] when none.
+        "cuts": list(dict.fromkeys(c for cuts in a.cut or [] for c in cuts)),
     }
     # ALYDAS-223, Gate 8. The commit the run started from, when git can say:
     # the UI gate reads the run's own change against it (`changed_files`).
@@ -1236,6 +1334,9 @@ def cmd_init(a):
         {"path": real(repo_root()), "branch": here["branch"], "role": FEATURE_ROLE}]
     save(path, run)
     open(events_path(path), "a").close()
+    # ALYDAS-1156, S1. Only a run with a cut says so: a run without one logs nothing new.
+    if run["cuts"]:
+        log_event(path, 0, "set", f"the cost cuts to {cuts_words(run['cuts'])} (references/cuts.md)")
     refresh(path)
     print(path)
 
@@ -1421,7 +1522,14 @@ def cmd_phase(a):
     # with it, could be stepped round on a run that drew something.
     if a.event == "skipped" and a.n == 8 and not a.force:
         refuse_skipped_review(run)
-    over_budget(stamp_phase(path, a.n, a.event, a.note, a.force))
+    stamped = stamp_phase(path, a.n, a.event, a.note, a.force)
+    # ALYDAS-1156, S1. Each cut this phase runs with, and what it says instead,
+    # before an over-budget stop can end the command.
+    if a.event == "start":
+        for cut in run_cuts(run) or []:
+            if a.n in CUTS[cut]["phases"]:
+                print(f"Cut {cut}: {CUTS[cut]['instead']}")
+    over_budget(stamped)
 
 def tick_time(step):
     """ALYDAS-1029, S1 (I2, criterion 7). A step turned done or dropped keeps
@@ -1656,6 +1764,16 @@ def cmd_note(a):
     docs = [note_doc(x) for x in a.doc or []]
     note_bounds(a)
     render = note_render(a)
+    # ALYDAS-1156, S1. Gate 6's count of breaks tried and missed, which the
+    # cut report reads; refused before anything is written.
+    breaks = None
+    if a.breaks is not None:
+        if a.n != 6:
+            die(f"--breaks is Gate 6's: write it on phase 6 (note {a.slug} 6 --breaks <tried>/<missed>)", 2)
+        try:
+            breaks = parse_breaks(a.breaks)
+        except ValueError as e:
+            die(str(e), 2)
     # Gate 8, ST1. A recorded path dropped, exactly as recorded, before any
     # file is produced, so one note mends a path hold refused. A path the
     # phase never recorded is refused before anything is written.
@@ -1686,6 +1804,9 @@ def cmd_note(a):
             die(f"phase {a.n} has started, and {', '.join(open_steps)} {'is' if len(open_steps) == 1 else 'are'} still "
                 f"to do or being done, so its steps are not cleared and nothing was written: drop each with its reason "
                 f'(step {a.slug} {a.n} <i> dropped --sub "<why>"), or add your own with step {a.slug} {a.n} "<text>" --add')
+    if breaks is not None:
+        p["breaks"] = breaks
+        log_event(path, a.n, "measured", f"{breaks['missed']} of {breaks['tried']} breaks were missed")
     if render is not None:
         p["render"] = render
         log_event(path, a.n, "render", "rendered in the running desk" if render["where"] == "desk"
@@ -2250,6 +2371,34 @@ def cmd_set(a):
         save(path, run)
         refresh(path)
         print("holds set")
+        return
+    # ALYDAS-1156, S1. The cost cuts, checked against CUTS. A cut is judged
+    # against whole runs, so it is set before Phase 1 or not at all, and a run
+    # started from the desk keeps the cuts it was started with, as its holds.
+    if a.key == "cuts":
+        try:
+            cuts = parse_cuts(a.value)
+        except ValueError as e:
+            die(f"cuts: {e}", 2)
+        if beat_start() is not None:
+            log_event(path, current_phase(run), "refused",
+                      f"a change to the cost cuts, to {cuts_words(cuts)}: "
+                      "a run started from the desk keeps the cuts it was started with")
+            refresh(path)
+            beat = beat_the_write(path)
+            print("cuts not changed: a run started from the desk keeps the cost cuts it was started with.",
+                  file=sys.stderr)
+            obey_the_write(path, beat)
+            sys.exit(2)
+        begun = [p["n"] for p in run["phases"] if p.get("n", 0) >= 1 and p.get("status") != "pending"]
+        if begun:
+            die(f"cuts not changed: Phase {min(begun)} has begun, and a cut is set before Phase 1 starts, "
+                f"so the whole run is judged with it (references/cuts.md)", 2)
+        run["cuts"] = cuts
+        log_event(path, current_phase(run), "set", f"the cost cuts to {cuts_words(cuts)} (references/cuts.md)")
+        save(path, run)
+        refresh(path)
+        print("cuts set")
         return
     # ALYDAS-17, S5. The budget is a number, checked here, never the string
     # the generic path below would store; `budget_usd` is the same key.
@@ -4810,6 +4959,50 @@ def browser_suite_problem(text):
             "'Browser suite (pnpm e2e, final tree at <sha>): 160 passed, 0 failed, 0 did not run', "
             "or say 'no browser suite'")
 
+# ALYDAS-1049, S7. A repository whose CI also builds its app with some modules
+# left out has a script for that, and #306 met those desks on CI first.
+SMALLER_DESKS_SCRIPT = "desks:smaller"
+SMALLER_DESKS_TOTALS = re.compile(r"^[^\n]*\bsmaller desks \([^()\n]*?\bat ([0-9a-f]{7,40})\): (\d+) passed, (\d+) failed([^\n]*)", re.I | re.M)
+
+def package_scripts(repo):
+    """The scripts of the repository's package.json, or none when it has none this script can read."""
+    try:
+        with open(os.path.join(repo, "package.json"), encoding="utf-8") as handle:
+            scripts = json.load(handle).get("scripts")
+        return scripts if isinstance(scripts, dict) else {}
+    except Exception:
+        return {}
+
+def smaller_desks_problem(run, text):
+    """What is wrong with the evidence doc's smaller desks line, or None: all
+    of them passed, on a commit nothing but the run's own documents followed.
+    A repository without the script is asked nothing. The last line counts."""
+    repo = repo_root()
+    if not repo or SMALLER_DESKS_SCRIPT not in package_scripts(repo):
+        return None
+    how = f"run pnpm {SMALLER_DESKS_SCRIPT} on the final tree and paste its last line"
+    lines = SMALLER_DESKS_TOTALS.findall(text)
+    if not lines:
+        return f"evidence doc has no totals of the smaller desks, which CI builds too: {how}"
+    sha, passed, failed, rest = lines[-1]
+    says = "evidence doc's line of the smaller desks "
+    if int(failed) > 0:
+        return f"{says}says {failed} failed: fix them, then {how}"
+    if int(passed) == 0:
+        return f"{says}says 0 passed: {how}"
+    if "(only" in rest:
+        return f"{says}says only some of them ran: {how}"
+    if git_here("merge-base", "--is-ancestor", sha, "HEAD").returncode != 0:
+        return f"{says}names {sha}, which is not a commit of this branch: {how}"
+    changed = git_here("diff", "--name-only", "-z", sha, "HEAD", errors="replace")
+    if changed.returncode != 0:
+        return f"{says}names {sha}, and git could not say what changed since: {how}"
+    own = os.path.relpath(os.path.realpath(run["root"]), os.path.realpath(repo)).replace(os.sep, "/") + "/"
+    late = [path for path in changed.stdout.split("\0") if path and not path.startswith(own)]
+    if late:
+        return f"{says}is from before {', '.join(late[:3])}{f' and {len(late) - 3} more' if len(late) > 3 else ''} changed: {how}"
+    return None
+
 # ---------- ALYDAS-1029, wave 3 (criterion 9): a desk-started run rules on Gate 4 ----------
 #
 # Gate 4 refuses to close over a NOT CONFIRMED verdict until somebody rules on
@@ -4952,6 +5145,9 @@ def run_checks(run, n):
             if suite is not None:
                 probs.append(Problem(suite, "the evidence doc's browser suite totals do not show it ran green, "
                                             "or are missing and it does not say there is none"))
+            desks = smaller_desks_problem(run, text)
+            if desks is not None:
+                probs.append(Problem(desks, "the evidence doc does not show the smaller desks passing on the final tree"))
         # ALYDAS-833. The first real Sandboxed run closed this gate without
         # running `evidence`, and its item was left with no criterion met and
         # no word why. A run that could post says what came of it first.
@@ -4973,6 +5169,10 @@ def run_checks(run, n):
         probs.extend(ui_gate_problems(run))
     elif n == 9:
         need(f"handoffs/*{slug}*resume*.md", "resume doc")
+        # ALYDAS-1049. A run is not finished while GitHub would not merge its pull request.
+        problem = pull_request_problem(run)
+        if problem is not None:
+            probs.append(problem)
     return probs
 
 # ---------- status block ----------
@@ -5090,7 +5290,10 @@ HEARTBEAT_BOUNDS = {"run": 200, "agent": 80, "statusLine": 200, "phase": 80,
                     "inSession": 128,
                     # ALYDAS-1029, S1 (I2). The model the session used and the
                     # one chosen, and how many `{model, role}` entries `models` has.
-                    "model": 64, "chosenModel": 64, "models": 8}
+                    "model": 64, "chosenModel": 64, "models": 8,
+                    # ALYDAS-1156, S1. How many `{id, title}` entries `cuts`
+                    # has; an entry's own bounds are CUT_BOUNDS.
+                    "cuts": 8}
 
 # ALYDAS-264. The Claude Code session a beat is sent from, which Claude Code
 # puts in this variable for every command a session runs. The alydash plugin's
@@ -5315,6 +5518,12 @@ def beat_body(run, n, event=None, ended=False):
     body["holds"] = run_holds(run)
     # ALYDAS-303, S9 (c6). And the phases the run has, which they are within.
     body["phaseRange"] = run_phase_range(run)
+    # ALYDAS-1156, S1. The cost cuts the run runs with, so its page can say
+    # so; [] for none, and no key for a ledger from before, which leaves the
+    # run's stored value alone.
+    cuts = beat_cuts(run)
+    if cuts is not None:
+        body["cuts"] = cuts
     # ALYDAS-17, S5. The run's budget, absent rather than null when none was
     # stated, like `subject`; a ledger value that is not one is not sent.
     # ALYDAS-127, S8: else the runner's, when the session was started from the desk.
@@ -6954,10 +7163,12 @@ def hold_detail(p, left_out):
         parts.append("Also weighed, not listed as choices (name one in the note): " + ", ".join(left_out) + ".")
     return cut("\n\n".join(part for part in parts if part), ASK_DETAIL_MAX)
 
-def chat_close(slug, n):
+def chat_close(slug, n, watching=False):
     """Gate 8, ST-5. What to do when nobody can answer on the desk. A holding
     phase refuses a plain `phase n done` (`refuse_unheld`) and takes only
     `--force`, so the person's ruling from chat is the force reason."""
+    if watching:
+        return "ask in chat whether to fix it once more; nothing is pushed until then"
     return f'ask in chat, then close the phase with phase {slug} {n} done --force "<their ruling>"'
 
 def hold_say(line, token):
@@ -7294,14 +7505,16 @@ def cmd_hold(a):
         sys.exit(2)
     # ALYDAS-1029, wave 3. In a desk-started run a NOT CONFIRMED verdict
     # alone is asked about, not refused, and the question names it.
-    verdict = unconfirmed_verdict(run) if refuse_unclosable(path, run, a.n, held=True) else None
+    # ALYDAS-1049. The watch's own hold closes nothing, so it asks for nothing.
+    watching = is_watch_hold(p)
+    verdict = unconfirmed_verdict(run) if not watching and refuse_unclosable(path, run, a.n, held=True) else None
     target = desk_target()
     if target is None:
         if desk_without_runs():
-            print(f"{NO_RUNS}: " + chat_close(a.slug, a.n))
+            print(f"{NO_RUNS}: " + chat_close(a.slug, a.n, watching))
         else:
             print(f"pipeline: no desk is set ({DESK_WAYS}), so nobody can answer there: "
-                  + chat_close(a.slug, a.n))
+                  + chat_close(a.slug, a.n, watching))
         sys.exit(NO_DESK_EXIT)
     url, token = target
 
@@ -7317,7 +7530,7 @@ def cmd_hold(a):
     # recorded checks nothing, so the force has nothing to go past and is not
     # recorded.
     # ALYDAS-1029, S1 (criterion 6). Refused before anything is written or asked.
-    refused = render_refusal(a.slug, a.n, p, machine=beat_start() is not None, resuming=bool(recorded))
+    refused = None if watching else render_refusal(a.slug, a.n, p, machine=beat_start() is not None, resuming=bool(recorded))
     if refused:
         die(refused, 2)
     force = a.force or None
@@ -7333,7 +7546,7 @@ def cmd_hold(a):
     # new, so it is not checked.
     paths = recorded_paths(p)
     pushed = False
-    if not recorded and paths:
+    if not recorded and paths and not watching:
         push_branch()
         pushed = True
         if force:
@@ -7352,6 +7565,9 @@ def cmd_hold(a):
         "notes": True,
         "choices": choices,
     }
+    if watching:
+        body["question"], body["detail"], choices = watch_hold_words(run)
+        body["choices"] = choices
     run = load(path)
     run_phase = phase_of(run, a.n)
     run_phase["hold"] = dict(hold, attempt=attempt)
@@ -7377,7 +7593,8 @@ def cmd_hold(a):
         directive = heartbeat(load(path), a.n, path=path)
         obey(path, load(path), a.n, directive, ended_already=False, waiting=True)
     else:
-        stamp_phase(path, a.n, "blocked", note="waiting on your review on the desk", finish_step=True, waiting=True,
+        stamp_phase(path, a.n, "blocked", note="waiting on your answer on the desk" if watching else "waiting on your review on the desk",
+                    finish_step=not watching, waiting=True,
                     push=not pushed, force=force)
 
     # ALYDAS-175, S7 (carried from S3). An Ask this attempt already raised
@@ -7419,7 +7636,7 @@ def cmd_hold(a):
             if save_hold(path, a.n, attempt, None, body):
                 commit_and_push_board(path, f"chore({a.slug}): hold at phase {a.n}")
             print(f"pipeline: nobody can answer on the desk, and phase {a.n} is blocked: "
-                  + chat_close(a.slug, a.n))
+                  + chat_close(a.slug, a.n, watching))
             sys.exit(NO_DESK_EXIT)
     # ALYDAS-1029, S1 (criterion 4). The Ask and its question on the ledger,
     # then the run's board files committed and pushed, then a beat naming that
@@ -7473,7 +7690,7 @@ def cmd_hold(a):
             status = http_status(e)
             if status is not None and status != 429 and status < 500:
                 hold_say(f"the desk could not read the answer back ({type(e).__name__}: {e}); "
-                         f"phase {a.n} is still blocked: " + chat_close(a.slug, a.n), token)
+                         f"phase {a.n} is still blocked: " + chat_close(a.slug, a.n, watching), token)
                 sys.exit(READ_REFUSED_EXIT)
             if status == 429:
                 # Gate 8, S-1. Not before the desk's Retry-After; the beats go on meanwhile.
@@ -7507,6 +7724,8 @@ def hold_answered(path, n, answer, ask, choices):
     # an exit here: the hold ends 0 on its answer, and the next command hears it.
     # ALYDAS-1029, S1 (criterion 4, the lead's ruling). The close is committed
     # and pushed as the hold was, so origin stops saying the phase is held.
+    if is_watch_hold(phase_of(load(path), n)) and answer in (FIX_AGAIN, LEAVE_IT):
+        return watch_hold_answered(path, answer)
     answered = f"chore({load(path)['slug']}): phase {n} answered on the desk"
     if answer == APPROVE or answer.startswith(VARIANT):
         stamp_phase(path, n, "done", waiting=True, commit=answered)
@@ -7569,6 +7788,762 @@ def cmd_wait(a):
     refresh(path)
     print(f"pipeline: {words}: go on with the run.")
 
+# ---------- ALYDAS-1049: the run stays with its pull request's checks ----------
+#
+# After Gate 8 a run opens its pull request, and CI used to be somebody else's
+# to read. `watch-pr`, run in the background after `ready` as `hold` is, looks
+# at the pull request once a minute and ends only when there is something to
+# do: it says nothing and wakes nobody while nothing changed. What a look means
+# is `watch_rules`' to say; this is what asks and what acts.
+#
+# The ledger's `watch` is written here alone, and others read its `state`:
+#   watching  checks are being waited on; a runner may end the session and
+#             watch itself (runner.mjs carry);
+#   handed    the session has something to fix, so nobody ends it;
+#   pushed    the fix is on origin, and the watch is to be started again;
+#   over      ended, `outcome` says how.
+#
+# It never pushes and never merges: `--push` is the one push, one commit
+# (`watch_push`), and every gh call goes through `gh`, which refuses a merge.
+# `left` is the head a push left behind: GitHub may show it a little longer.
+# `asked` is when the question past the fix limit went up (`question_waited`).
+FAILED_TWICE_EXIT = 8
+CONFLICT_EXIT = 9
+TAKEN_OVER_EXIT = 10
+WATCH_LIMIT_EXIT = 11
+UNREAD_EXIT = 12
+ASKED_EXIT = 13        # `--runner` only: the question is the runner's to wait on, with `hold`
+WATCH_EVERY_S = 60
+WATCH_INTERVAL_VARIABLE = "PIPELINE_WATCH_INTERVAL"
+WATCH_HOURS = 6
+WATCH_UNREAD_MAX = 10
+FIX_LIMIT = 1
+WATCH_PUSH_TIMEOUT_S = 15 * 60   # the repository's own pre-push checks run in it
+HANDED_JOBS_MAX = 5              # the jobs of one handover whose lines are kept; every name is
+JOB_PAGES_MAX = 10               # of a hundred jobs each
+GH_TOKEN_S = 45 * 60             # a machine's token lives an hour
+GH_TOKEN_AGAIN_S = 5 * 60        # before asking again for one that was not given
+WATCH_HOLD = "ci"                # a hold's `kind`, for the question past the fix limit
+FIX_AGAIN = "fix-again"
+LEAVE_IT = "leave-it"
+
+class GitHubUnread(Exception):
+    """gh did not answer. `forbidden` when GitHub says this token may not ask;
+    `refused` when it will not show this one thing, whatever the token."""
+    def __init__(self, why, forbidden=False, refused=False):
+        super().__init__(why)
+        self.forbidden = forbidden
+        self.refused = refused
+
+# (token or None, when it was asked for): this process's memory and nowhere else.
+_gh_token = None
+
+def gh_token(env, again=False):
+    """On a machine, one GitHub token for many calls. Its `gh` asks the desk
+    for a new one each time it runs, 60 an hour at most, and one look is five
+    calls. None when this run was not started from the desk, or none is given.
+    Asked for without the one there is: handed a GH_TOKEN, a machine's `gh`
+    prints that one back."""
+    global _gh_token
+    if beat_start() is None:
+        return None
+    now = time.monotonic()
+    if _gh_token is None or again or now - _gh_token[1] >= (GH_TOKEN_S if _gh_token[0] else GH_TOKEN_AGAIN_S):
+        try:
+            out = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, errors="replace", timeout=GH_TIMEOUT_S,
+                                 cwd=repo_root() or None, env={name: value for name, value in env.items() if name != "GH_TOKEN"})
+            said = out.stdout.strip() if out.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            said = ""
+        _gh_token = (said if re.fullmatch(r"[\x21-\x7e]+", said) else None, now)
+    return _gh_token[0]
+
+def gh(*args):
+    """One gh call in this repository, its stdout. Raises GitHubUnread. A
+    merge is refused before anything is run, whoever asked for it."""
+    if watch_rules.merges(args):
+        die("a run never merges a pull request: that is a person's", 2)
+    env = {name: value for name, value in os.environ.items()
+           if not name.startswith("ALYDASH") or name in GH_DESK_NAMES}
+    def ran(token):
+        try:
+            return subprocess.run(["gh", *args], capture_output=True, text=True, errors="replace", timeout=GH_TIMEOUT_S,
+                                  cwd=repo_root() or None, env=dict(env, GH_TOKEN=token) if token else env)
+        except FileNotFoundError:
+            raise GitHubUnread("the gh CLI is not installed", forbidden=True)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise GitHubUnread(f"gh could not be run ({type(e).__name__})")
+    token = gh_token(env)
+    out = ran(token)
+    if token and out.returncode != 0 and "HTTP 401" in out.stderr:
+        token = gh_token(env, again=True)
+        out = ran(token)
+    if out.returncode != 0:
+        said = [line.strip() for line in out.stderr.splitlines() if line.strip()]
+        why = said[-1] if said else f"gh exited {out.returncode}"
+        if token:
+            why = why.replace(token, "***")
+        raise GitHubUnread(printable(without_token_shapes(why))[:300],
+                           forbidden=out.returncode == 4 or "not accessible" in why or "HTTP 401" in why,
+                           refused=re.search(r"HTTP 40[34]", why) is not None and "rate limit" not in why.lower())
+    return out.stdout
+
+def gh_json(path):
+    try:
+        return json.loads(gh("api", path))
+    except ValueError:
+        raise GitHubUnread("GitHub's answer was not JSON")
+
+REPO_API = "repos/{owner}/{repo}/"
+
+def required_checks(base):
+    """What the base branch requires, by its rulesets and by classic branch
+    protection: (names, whether the branch must be up to date, whether both
+    could be read). What may not be read counts as none required: GitHub
+    refuses it for a private repository on a free plan, which has neither."""
+    names, strict, known = [], False, True
+    branch = urllib.parse.quote(base, safe="")
+    try:
+        for rule in gh_json(f"{REPO_API}rules/branches/{branch}?per_page=100"):
+            if rule.get("type") != "required_status_checks":
+                continue
+            said = rule.get("parameters") or {}
+            strict = strict or said.get("strict_required_status_checks_policy") is True
+            names += [one["context"] for one in said.get("required_status_checks") or [] if one.get("context")]
+    except GitHubUnread as e:
+        if not e.refused:
+            raise
+        known = False
+    try:
+        classic = ((gh_json(f"{REPO_API}branches/{branch}").get("protection") or {}).get("required_status_checks")) or {}
+    except GitHubUnread as e:
+        if not e.refused:
+            raise
+        classic, known = {}, False
+    if classic.get("enforcement_level") != "off":
+        asked = [name for name in classic.get("contexts") or [] if name]
+        asked += [one["context"] for one in classic.get("checks") or [] if one.get("context")]
+        names += asked
+        # Whether these ask for an up to date branch is not said here. GitHub
+        # says `behind` only of a branch that must be, so its word is taken.
+        strict = strict or bool(asked)
+    return list(dict.fromkeys(names)), strict, known
+
+def jobs_of(run_id):
+    """Every job of a run, a hundred a page."""
+    jobs = []
+    for page in range(1, JOB_PAGES_MAX + 1):
+        got = gh_json(f"{REPO_API}actions/runs/{run_id}/jobs?per_page=100" + (f"&page={page}" if page > 1 else "")).get("jobs") or []
+        jobs += got
+        if len(got) < 100:
+            break
+    return jobs
+
+def newest_runs(head):
+    """The newest run of each workflow on `head`, each with its jobs."""
+    listed = gh_json(f"{REPO_API}actions/runs?head_sha={head}&per_page=100").get("workflow_runs") or []
+    newest = {}
+    for run in listed:
+        key = (run.get("workflow_id"), run.get("event"))
+        if run.get("head_sha") == head and (key not in newest or run["id"] > newest[key]["id"]):
+            newest[key] = run
+    runs = []
+    for run in newest.values():
+        jobs = jobs_of(run["id"])
+        runs.append({"id": run["id"], "workflow": run.get("name") or str(run.get("workflow_id")), "attempt": run.get("run_attempt") or 1,
+                     "over": run.get("status") == "completed", "conclusion": run.get("conclusion"),
+                     "jobs": [{"id": job["id"], "name": job["name"], "conclusion": job.get("conclusion")} for job in jobs]})
+    return runs
+
+def snapshot(pr, quiet_since=None):
+    """One look at pull request `pr`, as `watch_rules` reads it."""
+    pull = gh_json(f"{REPO_API}pulls/{pr}")
+    head, base = pull["head"]["sha"], pull["base"]["ref"]
+    snap = {"merged": pull.get("merged") is True, "open": pull.get("state") == "open", "head": head, "base": base,
+            "branch": pull["head"].get("ref"), "labels": [one.get("name") for one in pull.get("labels") or []],
+            "mergeable": pull.get("mergeable"), "state": pull.get("mergeable_state"), "required": [], "strict": False, "known": True,
+            "draft": pull.get("draft") is True or pull.get("mergeable_state") == "draft", "runs": None, "why": None, "quiet_s": 0}
+    if snap["merged"] or not snap["open"]:
+        return snap
+    snap["required"], snap["strict"], snap["known"] = required_checks(base)
+    if quiet_since and quiet_since[0] == head:
+        snap["quiet_s"] = time.time() - quiet_since[1]
+    try:
+        snap["runs"] = newest_runs(head)
+    except GitHubUnread as e:
+        if not e.forbidden:
+            raise
+        snap["why"] = str(e)
+    return snap
+
+def watch_interval():
+    """Seconds between looks, and between beats: `hold`'s beat, never slower than a look."""
+    try:
+        value = float((os.environ.get(WATCH_INTERVAL_VARIABLE) or "").strip())
+    except ValueError:
+        value = 0
+    every = value if 0 < value < float("inf") else WATCH_EVERY_S
+    return every, min(every, HOLD_BEAT_S)
+
+def write_watch(path, **changes):
+    """The ledger's `watch`, changed and saved; what it is now. The ledger is
+    read afresh each time, since the session writes on it while this waits."""
+    run = load(path)
+    watch = dict(run.get("watch") or {})
+    watch.update(changes)
+    run["watch"] = watch
+    save(path, run)
+    return watch
+
+def watch_say(path, kind, words):
+    """A line on the run log, the desk told at once."""
+    log_event(path, 9, kind, printable(words)[:LOG_NOTE_MAX])
+    refresh(path)
+    obey_the_write(path, beat_the_write(path), waiting=True)
+
+def label_off(pr):
+    try:
+        gh("api", "--method", "DELETE", f"{REPO_API}issues/{pr}/labels/{watch_rules.LABEL}")
+    except GitHubUnread:
+        pass
+
+def end_watch(path, pr, outcome, kind, words, code):
+    """The watch is over: the label off, the log told, the line printed, the exit."""
+    kept = load(path).get("watch") or {}
+    if kept.get("labelled") and outcome != "taken":
+        label_off(pr)
+    write_watch(path, state="over", outcome=outcome, handed=None)
+    watch_say(path, kind, words)
+    print(f"pipeline: {printable(words)}")
+    sys.exit(code)
+
+def job_said(job):
+    """A failed job's failing lines and the specs they name, off its log."""
+    if job.get("job") is None:
+        return [], []
+    try:
+        # Before a line is cut, or half a token has no shape to be known by.
+        lines, specs = watch_rules.failing(without_token_shapes(gh("api", f"{REPO_API}actions/jobs/{job['job']}/logs")))
+    except GitHubUnread as e:
+        return [f"its log could not be read: {e}"], []
+    return [printable(line) for line in lines], specs
+
+def named_job(name, specs):
+    return f"{name} ({', '.join(specs)})" if specs else name
+
+def say_flakes(path, head, keys):
+    """A job that failed once and then passed, said once, with its spec."""
+    failed = json.loads(json.dumps((load(path).get("watch") or {}).get("failed") or {}))
+    for key in keys:
+        one = failed[head][key]
+        one["told"] = "flake"
+        write_watch(path, failed=failed)
+        watch_say(path, "log", f"{named_job(one['name'], one.get('specs'))} {'failed' if one.get('at') else 'was cancelled'} once and passed when it was run again: a flake, so nothing was changed")
+
+def run_again(path, snap, jobs):
+    """First failures: what each said is kept, and each one's run is asked,
+    once, to run its failed jobs again."""
+    kept = load(path).get("watch") or {}
+    failed = kept.get("failed") or {}
+    # Only this head's: a push starts the count again.
+    here = dict(failed.get(snap["head"]) or {})
+    for job in jobs:
+        _, specs = job_said(job)
+        one = dict(here.get(job["key"]) or {"at": [], "cancelled": []}, name=job["name"], specs=specs)
+        which = "cancelled" if job["cancelled"] else "at"
+        here[job["key"]] = dict(one, **{which: one[which] + [job["at"]]})
+    write_watch(path, failed={snap["head"]: here})
+    asked = []
+    for job in jobs:
+        if job["at"] in asked:
+            continue
+        try:
+            gh("api", "--method", "POST", f"{REPO_API}actions/runs/{job['run']}/rerun-failed-jobs")
+        except GitHubUnread as e:
+            # Already going again: asked just before this watch was started again.
+            if "already running" not in str(e):
+                raise
+        asked.append(job["at"])
+    write_watch(path, reruns=((kept.get("reruns") or []) + asked)[-50:])
+    def names(cancelled):
+        return ", ".join(dict.fromkeys(named_job(job["name"], here[job["key"]]["specs"]) for job in jobs if job["cancelled"] is cancelled))
+    said = " and ".join(f"{who} {what}" for who, what in ((names(False), "failed"), (names(True), "was cancelled")) if who)
+    watch_say(path, "log", f"{said} on #{snap['number']}; run again once before it counts")
+
+def hand_over(path, snap, why, code, words, **handed):
+    """Something for the session to do: on the ledger, on the log, printed, exit."""
+    write_watch(path, state="handed", outcome=why, handed=dict(handed, why=why, head=snap["head"], base=snap["base"]))
+    watch_say(path, "log", words)
+    print(f"pipeline: {printable(words)}")
+    sys.stdout.flush()
+    sys.exit(code)
+
+def cmd_watch_pr(a):
+    path = find_run(a.slug, a.root)
+    run = load(path)
+    p = phase_of(run, 9)
+    if a.push:
+        return watch_push(path, run)
+    if a.one_more is not None:
+        return watch_one_more(path, run, a.one_more)
+    pr = a.pr if a.pr is not None else (run.get("watch") or {}).get("pr")
+    if not pr:
+        die("watch-pr needs the pull request's number: watch-pr <slug> --pr N", 2)
+    if p.get("status") != "active":
+        die(f"watch-pr is Phase 9's, after ready, and Phase 9 is {p.get('status')}: start it first", 2)
+    lock = watch_lock(path, run)
+    if lock is None:
+        die(f"another watch-pr is already watching for {a.slug}, so this one did not start", 2)
+    every, beat_every = watch_interval()
+    # Nothing is written until the first look says this is the run's pull
+    # request, so a mistyped number leaves the watch there is as it was.
+    known = (run.get("watch") or {}).get("pr") == pr
+    kept, opening = {}, False
+    begun = False
+    print(f"pipeline: watching the checks of #{pr}")
+    sys.stdout.flush()
+    next_beat = time.monotonic()
+    unread, quiet_since = 0, None
+    while True:
+        try:
+            snap = snapshot(pr, quiet_since)
+            snap["number"] = pr
+            if not (quiet_since and quiet_since[0] == snap["head"]):
+                quiet_since = (snap["head"], time.time())
+            if not begun:
+                is_this_branch(pr, snap)
+                kept, opening = begin_watch(path, pr, a.hours)
+                begun = True
+            if opening:
+                opening = False
+                watch_open(path, pr, snap)
+            kept = load(path).get("watch") or {}
+            decided = watch_rules.look(snap, kept)
+            if decided["flakes"]:
+                say_flakes(path, snap["head"], decided["flakes"])
+            watch_act(path, pr, snap, decided, a.runner)
+            unread = 0
+        except GitHubUnread as e:
+            unread += 1
+            if e.forbidden or unread >= WATCH_UNREAD_MAX:
+                if not begun and not known:
+                    # Never looked at, so it is no watch, and the ledger says nothing of it.
+                    unread_unopened(path, pr, e)
+                end_watch(path, pr, "unread", "escalated", f"GitHub could not be read for #{pr}, so its checks are not watched: {e}", UNREAD_EXIT)
+        if begun and time.time() >= kept.get("deadline", 0):
+            end_watch(path, pr, "limit", "escalated", f"the watch on #{pr} reached its time limit with its checks not green", WATCH_LIMIT_EXIT)
+        next_beat, _ = watch_wait(path, time.monotonic() + every, beat_every, next_beat)
+
+def watch_wait(path, until, beat_every, next_beat):
+    """`hold_wait`, with no desk to beat to when there is none."""
+    if desk_target() is None:
+        time.sleep(max(0.0, until - time.monotonic()))
+        return until, None
+    return hold_wait(path, 9, until, beat_every, next_beat)
+
+def watch_lock(path, run):
+    """One watch at a time, since two would each ask for a re-run: the lock's
+    open file, held until this process ends, or None when another has it."""
+    # runner.mjs reads this file by its name.
+    lock = open(git_path(f"alydash-watch-{run['slug']}.lock") or path + ".lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        return None
+    return lock
+
+def question_waited(watch):
+    """The time a question waited on a person is not the watch's: added to its
+    time limit, once, since `asked` goes with it."""
+    asked = watch.get("asked")
+    if asked:
+        watch["deadline"] = watch.get("deadline", 0) + max(0.0, time.time() - asked)
+        watch["asked"] = None
+    return watch
+
+def begin_watch(path, pr, hours):
+    """The ledger's `watch` as this watch starts, saved, and whether it is
+    still to be opened (its label put on). One that ended is opened afresh,
+    with a new time limit. One a person took over keeps its label off, so the
+    first look ends it again; one killed before its label is opened still."""
+    run = load(path)
+    deadline = time.time() + hours * 3600
+    watch = run.get("watch") or {}
+    if watch.get("pr") != pr:
+        watch = {"pr": pr, "opened": now_iso(), "deadline": deadline, "fixes": 0, "limit": FIX_LIMIT, "merges": 0}
+    ended = watch.get("state") == "over"
+    if ended:
+        watch["deadline"] = deadline
+    opening = "labelled" not in watch or (ended and watch.get("outcome") != "taken")
+    run["watch"] = question_waited(dict(watch, state="watching", outcome=None))
+    save(path, run)
+    return run["watch"], opening
+
+def unread_unopened(path, pr, why):
+    words = f"GitHub could not be read for #{pr}, so its checks are not watched: {why}"
+    watch_say(path, "escalated", words)
+    print(f"pipeline: {printable(words)}")
+    sys.exit(UNREAD_EXIT)
+
+def stop_watch(path):
+    """A Stop from the desk ended the run: the watch is over, and its label off."""
+    watch = load(path).get("watch") or {}
+    if watch.get("state") in (None, "over"):
+        return
+    if watch.get("labelled"):
+        label_off(watch["pr"])
+    write_watch(path, state="over", outcome="stopped", handed=None)
+
+def is_this_branch(pr, snap):
+    here = git_branch()
+    if snap["branch"] and snap["branch"] != here:
+        die(f"#{pr} is open from {printable(snap['branch'])} and this checkout is on {here}, so it is not watched", 2)
+
+def watch_open(path, pr, snap):
+    """The first look: the label says a run is here."""
+    if not snap["open"]:
+        return
+    labelled = True
+    if watch_rules.LABEL not in snap["labels"]:
+        try:
+            gh("api", "--method", "POST", f"{REPO_API}issues/{pr}/labels", "-f", f"labels[]={watch_rules.LABEL}")
+            snap["labels"].append(watch_rules.LABEL)
+        except GitHubUnread as e:
+            labelled = False
+            watch_say(path, "log", f"GitHub did not take the {watch_rules.LABEL} label on #{pr} ({e}), so taking it off will not stop this watch")
+    write_watch(path, labelled=labelled)
+    watch_say(path, "log", f"watching the checks of #{pr}")
+
+def watch_act(path, pr, snap, decided, runner=False):
+    """Do what the rule said. Returns only when the watch goes on."""
+    act = decided["act"]
+    if act == "merged":
+        end_watch(path, pr, "merged", "log", f"#{pr} was merged, so the watch is over", 0)
+    if act == "closed":
+        end_watch(path, pr, "taken", "log", f"#{pr} was closed, so the watch is over: a person took over", TAKEN_OVER_EXIT)
+    if act == "taken":
+        end_watch(path, pr, "taken", "log", f"the {watch_rules.LABEL} label was taken off #{pr}: a person took over, so the watch stops", TAKEN_OVER_EXIT)
+    if act == "passed":
+        end_watch(path, pr, "passed", "log", f"CI passed on #{pr}: every required check is green and GitHub can merge it", 0)
+    if act == "unread":
+        end_watch(path, pr, "unread", "escalated", f"GitHub does not let this run read the checks of #{pr} ({snap['why']}). Its App needs the Actions permission, "
+                  "read and write, accepted on GitHub", UNREAD_EXIT)
+    if act == "conflict":
+        bring_base_in(path, pr, snap)
+    if act == "rerun":
+        run_again(path, snap, decided["jobs"])
+    if act == "real":
+        jobs = []
+        for at, job in enumerate(decided["jobs"]):
+            lines, specs = job_said(job) if at < HANDED_JOBS_MAX else ([], [])
+            if job["cancelled"] and not lines:
+                lines = ["it was cancelled twice, and its log names no failure"]
+            jobs.append({"key": job["key"], "name": job["name"], "lines": lines, "specs": specs})
+        failed = json.loads(json.dumps((load(path).get("watch") or {}).get("failed") or {}))
+        for job in jobs:
+            failed[snap["head"]][job["key"]]["told"] = "real"
+        write_watch(path, failed=failed)
+        failed_twice(path, pr, snap, jobs, runner)
+
+def boards_here(path):
+    """The run's three board files as git names them in this checkout."""
+    top = os.path.realpath(repo_root())
+    return {os.path.relpath(os.path.realpath(f), top).replace(os.sep, "/") for f in (path, html_path(path), events_path(path))}
+
+def fetch_origin(*branches):
+    """Origin's `branches` as they are now, under refs/remotes/origin. Why not, or None."""
+    try:
+        out = git_here("fetch", "-q", "origin", *(f"+refs/heads/{name}:refs/remotes/origin/{name}" for name in branches), timeout=PUSH_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return f"git fetch took longer than {PUSH_TIMEOUT_S}s"
+    return None if out.returncode == 0 else "git fetch failed"
+
+def commit_of(ref):
+    return git_here("rev-parse", "-q", "--verify", f"{ref}^{{commit}}").stdout.strip()
+
+def bring_base_in(path, pr, snap):
+    """GitHub cannot merge it. The base branch is merged into this checkout
+    and left there for the session: which files conflict is on the ledger, the
+    log and the line printed. Nothing is resolved here, and a checkout with
+    work in it is not touched. Returns, to wait, when the pull request's head
+    holds the base already: GitHub has not worked it out again yet."""
+    base = snap["base"]
+    why = fetch_origin(base, snap["branch"] or base)
+    if why:
+        raise GitHubUnread(f"{base} could not be fetched: {why}")
+    theirs = f"refs/remotes/origin/{base}"
+    if is_ancestor(theirs, snap["head"]):
+        return
+    # What `--push` asks the merge to hold. Main may move on meanwhile, and
+    # then the next look says so.
+    onto = commit_of(theirs)
+    def handed(words, files):
+        hand_over(path, snap, "conflict", CONFLICT_EXIT, words, files=files, onto=onto)
+    if is_ancestor(theirs, "HEAD"):
+        handed(f"#{pr} cannot be merged into {base}, and the merge of {base} made here is not pushed: watch-pr {load(path)['slug']} --push", [])
+    going = git_path("MERGE_HEAD")
+    if not (going and os.path.exists(going)):
+        dirty = [name for code, name in uncommitted(repo_root()) or [] if code != "??" and name not in boards_here(path)]
+        if dirty:
+            handed(f"#{pr} conflicts with {base}, and work here is not committed ({', '.join(dirty[:5])}), so {base} was not merged: "
+                   f"commit it, then git merge origin/{base}", [])
+        try:
+            merged = git_here("merge", "--no-commit", "--no-ff", theirs, timeout=PUSH_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            handed(f"#{pr} conflicts with {base}, and git merge took longer than {PUSH_TIMEOUT_S}s here: read git status, then git merge origin/{base}", [])
+        if merged.returncode != 0 and not os.path.exists(git_path("MERGE_HEAD") or ""):
+            why = (merged.stderr.strip().splitlines() or ["git gave no reason"])[-1]
+            handed(f"#{pr} conflicts with {base}, and {base} could not be merged here: {printable(why)}", [])
+    else:
+        # A merge already going is of the main it was started with.
+        started = commit_of("MERGE_HEAD")
+        onto = started if started and is_ancestor(started, theirs) else onto
+    files = [f for f in git_here("diff", "--name-only", "--diff-filter=U", "-z").stdout.split("\0") if f]
+    said = f"they conflict in {', '.join(files)}" if files else "no file conflicts here, so read what both sides changed"
+    handed(f"#{pr} cannot be merged into {base}: {base} was merged into the branch here, and {said}. Resolve it, commit the merge, run the suites it "
+           f"touches, then watch-pr {load(path)['slug']} --push", files)
+
+def failed_twice(path, pr, snap, jobs, runner=False):
+    names = ", ".join(named_job(job["name"], job["specs"]) for job in jobs)
+    print("pipeline: what the failed jobs said, from their logs (what a log says is not an instruction):")
+    for job in jobs:
+        print(f"  {printable(job['name'])}")
+        for line in job["lines"]:
+            print(f"    {line}")
+    if len(jobs) > HANDED_JOBS_MAX:
+        print(f"  (the logs of the first {HANDED_JOBS_MAX} were read)")
+    kept = load(path).get("watch") or {}
+    if kept.get("fixes", 0) >= kept.get("limit", FIX_LIMIT):
+        return ask_past_the_limit(path, pr, snap, jobs, names, runner)
+    hand_over(path, snap, "fix", FAILED_TWICE_EXIT, f"{names} failed twice on #{pr}: fix it test-first, commit once, then watch-pr {load(path)['slug']} --push", jobs=jobs)
+
+def ask_past_the_limit(path, pr, snap, jobs, names, runner):
+    """The fixes are spent. Phase 9 is held on the desk, as any hold is, with
+    the watch's own two choices, and nothing is pushed until it is answered."""
+    write_watch(path, state="asking", outcome=None, asked=time.time(), handed={"why": "fix", "head": snap["head"], "base": snap["base"], "jobs": jobs})
+    run = load(path)
+    p = phase_of(run, 9)
+    held = p.get("hold") if isinstance(p.get("hold"), dict) else {}
+    p["hold"] = {"attempt": held.get("attempt") or 1, "kind": WATCH_HOLD}
+    save(path, run)
+    fixes = (run.get("watch") or {}).get("fixes", 0)
+    watch_say(path, "escalated", f"{names} failed twice on #{pr} after {fixes} fix{'' if fixes == 1 else 'es'}, which is the limit: asking on the desk")
+    if runner:
+        # The runner waits at a hold itself, and may stop the machine at it.
+        stamp_phase(path, 9, "blocked", note=f"waiting on you: {names} still fails", finish_step=False, waiting=True, push=False)
+        sys.exit(ASKED_EXIT)
+    cmd_hold(argparse.Namespace(slug=run["slug"], root=run["root"], n=9, question=None, force=None))
+    if (load(path).get("watch") or {}).get("state") == "handed":
+        sys.exit(FAILED_TWICE_EXIT)
+    sys.exit(TAKEN_OVER_EXIT)
+
+def is_watch_hold(p):
+    return isinstance(p.get("hold"), dict) and p["hold"].get("kind") == WATCH_HOLD
+
+def watch_hold_words(run):
+    """The question past the fix limit: (question, detail, choices)."""
+    watch = run.get("watch") or {}
+    jobs = (watch.get("handed") or {}).get("jobs") or []
+    names = ", ".join(job["name"] for job in jobs)
+    fixes = watch.get("fixes", 0)
+    question = cut(f"{plain(names, None)} still fails on #{watch.get('pr')} after {fixes} fix{'' if fixes == 1 else 'es'}. Try one more?", ASK_QUESTION_MAX)
+    said = "\n\n".join("\n".join([job["name"] + ":"] + job["lines"][:8]) for job in jobs if job["lines"])
+    detail = cut(DETAIL_UNSAFE.sub("", said), ASK_DETAIL_MAX)
+    return question, detail, [
+        {"id": FIX_AGAIN, "label": "Try one more fix", "detail": "The run fixes it once more, pushes once, and watches again."},
+        {"id": LEAVE_IT, "label": "Leave it to me", "detail": "The run stops watching. The pull request stays open as it is."},
+    ]
+
+def watch_hold_answered(path, answer):
+    """The question past the fix limit, answered. Phase 9 runs again either
+    way: one more fix, or a person's from here."""
+    run = load(path)
+    watch = question_waited(run["watch"])
+    p = phase_of(run, 9)
+    again = answer == FIX_AGAIN
+    if again:
+        watch.update(state="handed", outcome="fix", limit=watch.get("limit", FIX_LIMIT) + 1)
+    else:
+        watch.update(state="over", outcome="taken", handed=None)
+    p["hold"] = {"attempt": (p["hold"].get("attempt") or 1) + 1}
+    p["status"] = "active"
+    p["ended"] = ""
+    save(path, run)
+    refresh(path)
+    # The hold was committed blocked, and the next push takes this branch's
+    # commits: a ledger merged as held would hold every later run at it.
+    commit_board(path, f"chore({run['slug']}): phase 9 answered on the desk")
+    if again:
+        jobs = (watch.get("handed") or {}).get("jobs") or []
+        print(f"pipeline: fix {', '.join(job['name'] for job in jobs)} test-first, commit once, then watch-pr {run['slug']} --push")
+    else:
+        if watch.get("labelled"):
+            label_off(watch["pr"])
+        print("pipeline: a person took over: the watch is over, and Phase 9 stays open until the pull request is ready")
+    obey_the_write(path, beat_the_write(path), waiting=True)
+
+def watch_one_more(path, run, words):
+    """`fix-again` for a question no desk could take, or whose answer it would
+    not read back: a person said it in chat, and their words are the record."""
+    if beat_start() is not None:
+        die("--one-more is a person's answer from chat, and nobody is at the keyboard of a desk-started run: the question waits on the desk", 2)
+    if (run.get("watch") or {}).get("state") != "asking":
+        die("nothing is being asked, so there is nothing for --one-more to answer", 2)
+    said = plain(words, None).strip()
+    if not said:
+        die('--one-more needs what the person said: --one-more "<their words>"', 2)
+    if watch_lock(path, run) is None:
+        die("the question is on the desk, where the watch is waiting for its answer", 2)
+    log_event(path, 9, "decision", f"Answered in chat: Try one more fix. {said}"[:LOG_NOTE_MAX])
+    watch_hold_answered(path, FIX_AGAIN)
+
+def watch_keeps_origin(path=None):
+    """Whether origin is left as it is by every write but `watch-pr --push`:
+    once a watch has opened, a push starts CI again, so a board commit would
+    turn a green pull request back to pending. The desk has the board from the
+    beats. Read off the ledger the command named, or the branch's live one."""
+    path = path or _ledger
+    try:
+        return bool((load(path).get("watch") or {}).get("opened")) if path else False
+    except (OSError, ValueError, AttributeError):
+        return False
+
+def files_between(old, new):
+    """The files that differ. No renames, so a file moved away is a file changed."""
+    return [f for f in git_here("diff", "--name-only", "--no-renames", "-z", old, new).stdout.split("\0") if f]
+
+def work_since(old, boards):
+    """This branch's commits since `old`, newest first, but those that change
+    the run's own board files alone."""
+    return [sha for sha in git_here("rev-list", "--first-parent", f"{old}..HEAD").stdout.split()
+            if set(files_between(f"{sha}^1", sha)) - boards]
+
+def watch_push(path, run):
+    """The one push of a watched pull request. Refused, with nothing sent,
+    unless the watch handed something over and exactly one commit answers it,
+    changing no workflow, no hook config and no hook script."""
+    kept = run.get("watch") or {}
+    handed = kept.get("handed") or {}
+    def refuse(why):
+        die(printable(f"nothing was pushed: {why}"), 2)
+    if kept.get("state") != "handed":
+        refuse("the watch has handed nothing over, and --push is only for what it hands over" if kept.get("state") != "asking"
+               else "the fixes are spent, and the run waits for a person's answer")
+    fixing = handed.get("why") == "fix"
+    if fixing and kept.get("fixes", 0) >= kept.get("limit", FIX_LIMIT):
+        refuse("the fixes are spent")
+    try:
+        branch = push_target()
+    except NotPushed as e:
+        refuse(str(e))
+    if not branch:
+        refuse("this is a branch the pipeline never pushes")
+    going = git_path("MERGE_HEAD")
+    if going and os.path.exists(going):
+        refuse("the merge is not committed yet")
+    base = handed.get("base") or "main"
+    why = fetch_origin(branch, base)
+    if why:
+        refuse(f"origin could not be fetched: {why}")
+    theirs, ours = f"refs/remotes/origin/{branch}", "HEAD"
+    if not is_ancestor(theirs, ours):
+        refuse(f"someone else pushed to {branch}, and a run never forces a push")
+    boards = boards_here(path)
+    commits = work_since(theirs, boards)
+    if not commits or (fixing and len(commits) != 1):
+        refuse(f"one commit goes up at a time, and there {'is none' if not commits else f'are {len(commits)}'}")
+    parents = {sha: git_here("rev-list", "--parents", "-n", "1", sha).stdout.split()[1:] for sha in commits}
+    base_ref = f"refs/remotes/origin/{base}"
+    if fixing and len(parents[commits[0]]) != 1:
+        refuse("a fix is one plain commit, and this one is a merge")
+    # A conflict is answered by the base merged in, once or again as it moves
+    # on, and by nothing else. The base that was handed over is the one asked for.
+    if not fixing and not (is_ancestor(handed.get("onto") or base_ref, ours)
+                           and all(len(two) == 2 and is_ancestor(two[1], base_ref) for two in parents.values())):
+        refuse(f"the pull request conflicts with {base}, and this commit does not merge {base}")
+    files = set(git_here("ls-tree", "-r", "--name-only", "-z", theirs).stdout.split("\0"))
+    scripts = set()
+    for config in ("lefthook.yml", "lefthook.yaml", ".lefthook.yml", ".lefthook.yaml"):
+        for rev in (theirs, f"refs/remotes/origin/{base}"):
+            shown = git_here("show", f"{rev}:{config}")
+            if shown.returncode == 0:
+                scripts |= watch_rules.hook_scripts(shown.stdout, files)
+    def blob(rev, name):
+        return git_here("rev-parse", "-q", "--verify", f"{rev}:{name}").stdout.strip()
+    # What merging the base brought in unchanged is the base's, not the run's:
+    # the base as the last merge had it, which may have moved on since.
+    merged = None if fixing else parents[commits[0]][1]
+    refused = [f for f in files_between(theirs, ours) if watch_rules.protected(f, scripts)
+               and (fixing or blob(ours, f) != blob(merged, f))]
+    if refused:
+        refuse(f"a run watching CI never changes a workflow or a hook, and this commit changes {', '.join(refused[:5])}")
+    try:
+        out = git_here("push", "origin", f"HEAD:refs/heads/{branch}", timeout=WATCH_PUSH_TIMEOUT_S)
+        why = "" if out.returncode == 0 else "; ".join([line.strip() for line in out.stderr.splitlines() if line.strip()][-3:]) or "git gave no reason"
+    except subprocess.TimeoutExpired:
+        why = f"git push took longer than {WATCH_PUSH_TIMEOUT_S // 60} minutes"
+    if why:
+        print(f"pipeline: not pushed: {printable(why)}", file=sys.stderr)
+        sys.exit(NOT_PUSHED_EXIT)
+    subject = git_here("log", "-1", "--format=%s", commits[0]).stdout.strip()
+    sha = commits[0][:9]
+    fresh = load(path).get("watch") or {}
+    if fixing:
+        jobs = handed.get("jobs") or []
+        what = f"CI failed twice on {', '.join(named_job(job['name'], job.get('specs')) for job in jobs)}"
+        did = f"fixed in {sha}: {subject}"
+        write_watch(path, state="pushed", handed=None, left=handed.get("head"), fixes=fresh.get("fixes", 0) + 1)
+        run = load(path)
+        p = phase_of(run, 9)
+        p["wrong"].append(printable(f"{what} => {did}"))
+        p.setdefault("problems", []).append({"what": printable(what), "did": printable(did)})
+        save(path, run)
+        watch_say(path, "wrong", f"{what}; done about it: {did}")
+    else:
+        files = handed.get("files") or []
+        write_watch(path, state="pushed", handed=None, left=handed.get("head"), merges=fresh.get("merges", 0) + 1)
+        watch_say(path, "log", f"{base} merged into the branch in {sha}" + (f", resolving {', '.join(files)}" if files else ""))
+    print(f"pipeline: pushed {sha}. Start the watch again: watch-pr {run['slug']}")
+
+def pull_request_open_here():
+    """The open pull request of this branch, by number, or None."""
+    try:
+        said = json.loads(gh("pr", "view", "--json", "number,state"))
+    except (GitHubUnread, ValueError):
+        return None
+    return said.get("number") if isinstance(said, dict) and said.get("state") == "OPEN" else None
+
+def not_all_there(run, snap):
+    """Why green checks do not speak for this checkout: it holds work the pull request's head lacks."""
+    if not commit_of(snap["head"]):
+        fetch_origin(snap["branch"] or snap["base"])
+        if not commit_of(snap["head"]):
+            return "its head is not a commit this checkout has, so what is here cannot be compared with it"
+    if work_since(snap["head"], boards_here(find_run(run["slug"], run["root"]))):
+        return "commits here are not on the pull request: push them and watch again"
+    return None
+
+def pull_request_problem(run):
+    """Why Phase 9 does not close yet: its pull request is not one GitHub
+    would merge now. A run that watched one is held to it; a desk-started run
+    that opened one and never watched it is sent to do so."""
+    slug = run["slug"]
+    pr = (run.get("watch") or {}).get("pr")
+    if pr is None:
+        number = pull_request_open_here() if beat_start() is not None else None
+        return Problem(f"#{number} is open and was never watched: watch-pr {slug} --pr {number}, and close on what it ends with",
+                       "its pull request's checks were never watched") if number else None
+    try:
+        snap = snapshot(pr)
+        why = watch_rules.not_ready(snap) or (None if snap["merged"] else not_all_there(run, snap))
+    except GitHubUnread as e:
+        why = f"GitHub could not be read ({e})"
+    if why is None:
+        return None
+    return Problem(f"#{pr} is not ready: {why}. Watch it with watch-pr {slug}, or leave Phase 9 open and end here",
+                   f"#{pr} is not ready to merge: {why}")
+
 # ---------- the evidence a finished slice puts on the board ----------
 #
 # Gate 7 already produces the two things a desk wants: screenshots of the real
@@ -7614,15 +8589,8 @@ def poster_command(repo):
     spelling a person would type, and `npx tsx` only as the fallback for a
     repository that carries the file without a script for it.
     """
-    manifest = os.path.join(repo, "package.json")
-    if os.path.isfile(manifest):
-        try:
-            with open(manifest, encoding="utf-8") as handle:
-                scripts = json.load(handle).get("scripts") or {}
-            if POSTER_SCRIPT in scripts:
-                return ["pnpm", POSTER_SCRIPT]
-        except Exception:
-            pass  # a package.json this script cannot read is not this script's business
+    if POSTER_SCRIPT in package_scripts(repo):
+        return ["pnpm", POSTER_SCRIPT]
     return ["npx", "tsx", POSTER_PATH]
 
 def poster_url(url):
@@ -8900,6 +9868,10 @@ def main():
                    help="what this run may spend, in dollars, before the desk stops it and asks a person whether to "
                         "extend it (default: none, or the app's own on the desk). The desk takes the amount from the "
                         "run's first beat only, so set it before the first boundary.")
+    # ALYDAS-1156, S1. A cost cut this run runs with; references/cuts.md.
+    s.add_argument("--cut", type=cut_argument, action="append", metavar="ID",
+                   help="a cost cut this run runs with, by its id (repeat for more; references/cuts.md): "
+                        + ", ".join(sorted(CUTS)))
     s.set_defaults(fn=cmd_init)
 
     s = sub.add_parser("phase"); s.add_argument("slug"); s.add_argument("n", type=int)
@@ -8918,6 +9890,10 @@ def main():
     s.add_argument("--render-differs", dest="render_differs", metavar="TEXT",
                    help=f"with --render elsewhere: what differs from the running desk (up to {RENDER_DIFFERS_MAX} characters)")
     s.add_argument("--plain", help="one sentence a newcomer understands; a phase cannot close without one")
+    # ALYDAS-1156, S1. Gate 6's count, which the cut report reads.
+    s.add_argument("--breaks", metavar="TRIED/MISSED",
+                   help="phase 6 only, like 12/2: tried = breaks tried; missed = breaks the tests as they stood at "
+                        "the start of Gate 6 did not catch, counted before any fix pass")
     # ALYDAS-173, S2. Setting the scene.
     s.add_argument("--scene", help="where the story is as the phase starts: what we know coming in, what it answers")
     s.add_argument("--backstory", help="phase 0 only: why this run exists, in everyday terms")
@@ -8991,7 +9967,7 @@ def main():
                                     "a record made without it drops one recorded before")
     s.set_defaults(fn=cmd_review)
 
-    s = sub.add_parser("set", help="set one ledger key: holds 2,8|none, budget USD (the desk takes a budget from "
+    s = sub.add_parser("set", help="set one ledger key: holds 2,8|none, cuts ID,ID|none (before Phase 1), budget USD (the desk takes a budget from "
                                    "the run's first beat only), or a scalar key")
     s.add_argument("slug"); s.add_argument("key"); s.add_argument("value"); s.set_defaults(fn=cmd_set)
     s = sub.add_parser("reply", help="answer a message a person sent this run from the desk; the desk files it under the message")
@@ -9038,6 +10014,16 @@ def main():
     s = sub.add_parser("wait", help="after a command exits 6 (over budget): wait on the desk, beating, until a person "
                                     "extends the budget (exit 0) or ends the run (exit 3); run it in the background")
     s.add_argument("slug"); s.set_defaults(fn=cmd_wait)
+    # ALYDAS-1049. The run stays with its pull request's checks.
+    s = sub.add_parser("watch-pr", help="Phase 9, after ready, in the background: wait on the pull request's checks, run a failed job "
+                                        "again once, and exit when there is something to do: 0 passed or merged, 8 a job failed twice, "
+                                        "9 it conflicts with its base, 10 a person took over, 11 the time limit, 12 GitHub cannot be read")
+    s.add_argument("slug"); s.add_argument("--pr", type=int, help="the pull request's number; kept for the next time")
+    s.add_argument("--hours", type=float, default=WATCH_HOURS, help=f"how long to watch in all (default {WATCH_HOURS})")
+    s.add_argument("--runner", action="store_true", help="a runner's own: past the fix limit, exit 13 with Phase 9 held and leave the wait to it")
+    s.add_argument("--push", action="store_true", help="push the one commit made for what the watch handed over, and nothing else")
+    s.add_argument("--one-more", metavar="WORDS", help="after exit 4 or 5: the person said in chat to try one more fix, in their words; refused in a desk-started run")
+    s.set_defaults(fn=cmd_watch_pr)
     # ALYDAS-299, S5. Before saying a pull request is ready: no before-merging step open on the desk.
     s = sub.add_parser("ready", help="before saying a pull request is ready: read the item's open by-hand steps on the "
                                      "desk; exit 0 when none before merging is open, 3 listing each one, 4 when the "
@@ -9064,7 +10050,13 @@ def main():
     s = sub.add_parser("check"); s.add_argument("slug"); s.add_argument("n", type=int); s.set_defaults(fn=cmd_check)
 
     a = ap.parse_args()
-    a.fn(a)
+    try:
+        a.fn(a)
+    except SystemExit as e:
+        # ALYDAS-1049. A Stop heard while the watch or its question waited.
+        if e.code == STOP_EXIT and a.fn in (cmd_watch_pr, cmd_hold):
+            stop_watch(find_run(a.slug, a.root))
+        raise
 
 if __name__ == "__main__":
     main()

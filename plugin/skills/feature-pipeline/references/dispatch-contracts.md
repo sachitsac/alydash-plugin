@@ -7,6 +7,10 @@ The advisor contract goes into every subagent prompt, of any kind: builder,
 fixer, breaker, reviewer, UI reviewer, claim checker, researcher. The others go
 where their heading says.
 
+When the run has a cost cut on (the ledger's `cuts`, `cuts.md`), the lead
+also copies each active cut's instruction, the line `phase <slug> <n> start`
+printed for it, into every builder brief, beside these contracts.
+
 ---
 
 ## Implementer contract

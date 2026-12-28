@@ -1051,6 +1051,45 @@ class TestDocsTeachTheBudget(unittest.TestCase):
         self.assertNotIn(pipeline.BUDGET_EXIT, hold_exit_codes())
 
 
+class TestDocsTeachTheWatch(unittest.TestCase):
+    """ALYDAS-1049, S8. `watch-pr`'s exits are documented as hold's are, read
+    off the script, and Finish starts it after `ready`."""
+
+    WATCH = "When a run watches its pull request"
+
+    def body(self):
+        return section(read("SKILL.md"), self.WATCH) or ""
+
+    def test_skill_md_says_what_every_watch_exit_code_means(self):
+        codes = exit_codes("cmd_watch_pr")
+        for named in ("FAILED_TWICE_EXIT", "CONFLICT_EXIT", "TAKEN_OVER_EXIT", "WATCH_LIMIT_EXIT", "UNREAD_EXIT", "ASKED_EXIT"):
+            self.assertIn(getattr(pipeline, named), codes, named)
+        documented = [int(c) for c in re.findall(r"^- \*\*(\d+)\*\*", self.body(), re.M)]
+        self.assertEqual(sorted(documented), sorted(codes))
+
+    def test_each_exit_bullet_opens_with_what_its_code_means(self):
+        bullets = {int(c): " ".join(words.split()) for c, words in re.findall(r"^- \*\*(\d+)\*\*,([^\n]*)", self.body(), re.M)}
+        for code, opening in ((0, "CI passed"), (pipeline.STOP_EXIT, "stopped"), (pipeline.NOT_PUSHED_EXIT, "not pushed"),
+                              (pipeline.FAILED_TWICE_EXIT, "a job failed twice"), (pipeline.CONFLICT_EXIT, "a conflict"),
+                              (pipeline.TAKEN_OVER_EXIT, "a person took over"), (pipeline.WATCH_LIMIT_EXIT, "the time limit"),
+                              (pipeline.UNREAD_EXIT, "GitHub could not be read"), (pipeline.ASKED_EXIT, "only with `--runner`")):
+            with self.subTest(code=code):
+                self.assertTrue(bullets.get(code, "").startswith(opening), f"- **{code}** opens {bullets.get(code)!r}")
+
+    def test_it_is_started_in_the_background_and_a_fix_goes_up_with_push(self):
+        body = " ".join(self.body().split())
+        self.assertIn("run_in_background", body)
+        self.assertRegex(body, r"test-first")
+        self.assertRegex(body, r'"\$PIPE" watch-pr <slug> --push')
+        self.assertIn(pipeline.watch_rules.LABEL, body)
+
+    def test_finish_starts_the_watch_after_ready(self):
+        finish = read("references", "phases.md").split("## §9 Finish", 1)[1]
+        ready, watch = finish.find('"$PIPE" ready <slug>'), finish.find('"$PIPE" watch-pr <slug> --pr N')
+        self.assertGreater(ready, 0)
+        self.assertGreater(watch, ready)
+
+
 class TestWritingForTheReader(unittest.TestCase):
     """The rules, each pinned by the phrase that states it, inside the section."""
 
@@ -1699,6 +1738,79 @@ class TestTheDocsSayWhatTheItemFileHolds(unittest.TestCase):
         for name, text in (("phases.md §0", zero), ("SKILL.md", skill)):
             self.assertRegex(text, r"item <slug> --write`.{0,900}could not be read.{0,300}by hand",
                              f"{name} does not say what the item file holds when the read was refused")
+
+
+class TestTheDocsTeachCostCuts(unittest.TestCase):
+    """ALYDAS-1156, S1. `references/cuts.md` names every cut `CUTS` has, how
+    to switch one on and that `pnpm cuts:report` judges it; the two reading
+    rules a cut changes say so where they are written; a brief carries an
+    active cut's instruction; and Gate 2 records its count of breaks."""
+
+    UNLESS = "unless the run has cut `reads-in-place` (references/cuts.md)"
+
+    @staticmethod
+    def flat(text):
+        return " ".join(re.sub(r"(?m)^>", "", text).split())
+
+    def test_cuts_md_names_every_cut_with_its_title_and_phases(self):
+        self.assertGreaterEqual(len(pipeline.CUTS), 1, "the scan reads CUTS")
+        text = read("references", "cuts.md")
+        for cut, spec in sorted(pipeline.CUTS.items()):
+            with self.subTest(cut=cut):
+                row = re.search(rf"^\| `{re.escape(cut)}` \|(.*)$", text, re.M)
+                self.assertIsNotNone(row, f"cuts.md has no row for `{cut}`")
+                self.assertIn(spec["title"], row.group(1))
+                self.assertIn(", ".join(str(n) for n in spec["phases"]), row.group(1))
+
+    def test_cuts_md_says_how_to_switch_one_on_and_what_judges_it(self):
+        text = read("references", "cuts.md")
+        calls = pipe_lines(text)
+        self.assertTrue(any(re.match(r"init <slug> .*--cut\b", c) for c in calls), calls)
+        self.assertTrue(any(re.match(r"set\s+<slug> cuts\b", c) for c in calls), calls)
+        flat = self.flat(text)
+        self.assertIn("refused, exit 2, once Phase 1 has begun", flat)
+        self.assertIn("`pnpm cuts:report`", flat)
+        self.assertIn("only from 3 runs", flat)
+        self.assertIn("worse by more than a fifth", flat)
+        self.assertIn("`note <slug> 6 --breaks <tried>/<missed>`", flat)
+
+    def test_cuts_md_says_what_a_saving_waits_for(self):
+        # The report's rule: no quality figure per slice worse by more than a
+        # fifth, each stated for 3 of the cut's runs, and later fixes stated
+        # only 7 days after each run's merge.
+        flat = self.flat(read("references", "cuts.md"))
+        self.assertIn("no quality figure per slice is worse by more than a fifth", flat)
+        self.assertIn("each quality figure is stated for at least 3 of its runs", flat)
+        self.assertIn("Later fixes are not stated until 7 days after each run's merge", flat)
+        self.assertIn("no cut reads saving until its third run is 7 days past its merge", flat)
+        self.assertIn('"not judged yet" (verdict `too early`)', flat)
+        self.assertIn("when the last window closes", flat)
+        self.assertNotIn("no quality figure is worse.", flat)
+        self.assertIn("missed = breaks the tests as they stood at the start of Gate 6 did not catch, "
+                      "counted before any fix pass", flat)
+
+    def test_the_two_reading_rules_name_the_cut(self):
+        skill = self.flat(section(read("SKILL.md"), "Context discipline") or "")
+        self.assertIn("A question needing more than three files is a subagent, not a Read chain, " + self.UNLESS, skill)
+        one = self.flat(read("references", "phases.md").split("## §1 Brainstorm", 1)[1].split("## §2", 1)[0])
+        self.assertRegex(one, r"Push reading into subagents: .{0,120}" + re.escape(self.UNLESS))
+
+    def test_a_brief_carries_each_active_cut_s_instruction(self):
+        head = self.flat(read("references", "dispatch-contracts.md").split("## Implementer contract", 1)[0])
+        self.assertIn("copies each active cut's instruction", head)
+        self.assertIn("into every builder brief", head)
+
+    def test_gate_2_records_the_count_of_breaks(self):
+        gate = self.flat(read("references", "gates.md").split("## Gate 2", 1)[1].split("## Gate 3", 1)[0])
+        self.assertIn("`note <slug> 6 --breaks <tried>/<missed>`", gate)
+        self.assertIn("missed = breaks the tests as they stood at the start of Gate 6 did not catch, "
+                      "counted before any fix pass", gate)
+        self.assertIn("before any fix", gate)
+
+    def test_the_ledger_block_names_init_cut_and_note_6_breaks(self):
+        calls = pipe_lines(read("SKILL.md"))
+        self.assertTrue(any(re.match(r"init <slug> .*--cut\b", c) for c in calls), calls)
+        self.assertTrue(any(re.match(r"note\s+<slug> 6 --breaks\b", c) for c in calls), calls)
 
 if __name__ == "__main__":
     unittest.main()

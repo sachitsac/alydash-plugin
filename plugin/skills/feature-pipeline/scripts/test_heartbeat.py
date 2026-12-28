@@ -324,6 +324,16 @@ def read_desk_strings(repo, named, relative, name):
     return [m.group(2) for m in strings]
 
 
+def read_desk_regex(repo, named, relative, name):
+    """`export const <name> = /^...$/;`, a regex literal without flags, as its
+    source between the slashes (ALYDAS-1156, S1)."""
+    path, source = _declaration(repo, named, relative, name)
+    found = re.match(rf"export\s+const\s+{name}\b[^=]*=\s*/((?:[^/\\\n]|\\.)+)/\s*;", source)
+    if found is None:
+        raise DeskUnreadable(f"{name} is declared in {path} but not as a regex literal without flags this pin can read")
+    return found.group(1)
+
+
 def desk_constant(case, reader, relative, name, repo=None, named=None):
     """`reader` against DESK_REPO, with the rule above: absent skips (loudly) or
     fails, unreadable fails. `repo` and `named` are for the reader's own cases."""
@@ -1210,6 +1220,17 @@ class HeartbeatCase(ScratchRunCase):
             {field: theirs.get(field) for field in sorted(ours)},
             "pipeline.py's hand copy of HEARTBEAT_BOUNDS disagrees with the desk's",
         )
+
+    def test_the_cut_bounds_are_the_desks_cut_bounds(self):
+        """ALYDAS-1156, S1. CUT_BOUNDS and CUT_ID are the skill's hand copy of
+        the desk's bounds for one entry of a beat's `cuts`; test_cuts holds
+        CUTS to them, so they hold CUTS to the desk only while they agree."""
+        pipeline = pipeline_module()
+        theirs = desk_constant(self, read_desk_table, DESK_HEARTBEAT_BODY, "CUT_BOUNDS")
+        self.assertEqual(pipeline.CUT_BOUNDS, theirs, "pipeline.py's hand copy of CUT_BOUNDS disagrees with the desk's")
+        pattern = desk_constant(self, read_desk_regex, DESK_HEARTBEAT_BODY, "CUT_ID")
+        self.assertEqual("^" + pipeline.CUT_ID.pattern + "$", pattern,
+                         "pipeline.py's CUT_ID, matched whole, disagrees with the desk's")
 
     # ---------- Gate 6 residual R13: save, then render, then report ----------
 
@@ -3769,8 +3790,8 @@ class HeartbeatCase(ScratchRunCase):
         note = subcommands(build_parser())["note"]
         flags = sorted(a.option_strings[-1] for a in note._actions
                        if a.option_strings and a.nargs != 0 and not a.choices and a.dest not in ("help", "root"))
-        # ALYDAS-1029 added --render-differs, the twentieth.
-        self.assertEqual(len(flags), 20, flags)
+        # ALYDAS-1029 added --render-differs, the twentieth; ALYDAS-1156 --breaks.
+        self.assertEqual(len(flags), 21, flags)
         self.init_scratch()
         self.assertEqual(self.run_pipeline("note", "scratch", "2", "--summary", "seeded").returncode, 0)
         boards = os.path.join(self.root, "boards")

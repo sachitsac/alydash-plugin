@@ -1,0 +1,13 @@
+export const WATCH_ASKED_EXIT: number;
+export const STOPPED_EXIT: number;
+type Ledger = { path: string; run: unknown };
+export function watchToKeep(ledgers: readonly Ledger[] | null, branch: string | null): { root: string; slug: string; n: number; attempt: string; pr: number; ask: string } | null;
+export function watchHanded(ledgers: readonly Ledger[] | null, branch: string | null): boolean;
+export function watchOpen(ledgers: readonly Ledger[] | null, branch: string | null): boolean;
+export function watchedBranch(ledgers: readonly Ledger[] | null, branch: string | null): boolean;
+export function watchedRun(ledgers: readonly Ledger[] | null, branch: string | null): { root: string; slug: string } | null;
+export function watchKey(watch: unknown): string;
+export function watchPrompt(watch: unknown, slug: string): string | null;
+export function mergesPullRequest(args: readonly unknown[] | null): boolean;
+export const NEVER_MERGES: string;
+export function refusedWhileWatching(command: unknown): string | null;

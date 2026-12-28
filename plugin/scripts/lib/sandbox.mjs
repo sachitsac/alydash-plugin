@@ -549,8 +549,10 @@ export function watchSays({ held, asked, turnEnded: ended, hookAgoS }) {
 // Claude Code signs in with, which the unit's environment holds.
 export const SANDBOX_SESSION_ENV = Object.freeze(['CLAUDE_CODE_OAUTH_TOKEN']);
 // Never a session's, whatever a list names: the pickup's answer holds the
-// run's token, which a session reads from the credential store.
-const NEVER = [PICKED_UP, PICKUP_FAILED];
+// run's token, which a session reads from the credential store. And no GitHub
+// token (ALYDAS-1049): the plugin's `gh` uses one it is handed, so one that
+// stood here would be used past its hour.
+const NEVER = [PICKED_UP, PICKUP_FAILED, 'GH_TOKEN'];
 
 // The environment of a sandbox session, and of the wait at its holds. The
 // laptop's own rule (lib/runner.mjs claudeEnv: the short list, the names
@@ -566,7 +568,7 @@ const NEVER = [PICKED_UP, PICKUP_FAILED];
 //   - ALYDASH_RUN_WRAP_UP=1, since the command pushes and then closes the
 //     run itself, as its last step;
 //   - `shims` first on PATH, the folder of the plugin's own `gh`, which asks
-//     the desk for the hour's GitHub token each time it is run.
+//     the desk for the hour's GitHub token each time it is run without one.
 //
 // Anything else the unit's environment holds is not passed.
 export function sandboxEnv(base, { credentials, start, desk, shims }) {

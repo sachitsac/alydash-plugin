@@ -87,7 +87,7 @@ python3 "$PIPE" note <slug> 0 --backstory "<why this run exists, in everyday ter
 Explore the design space; land on an approach and its rejected alternatives.
 Any optional domain skill goes here, before the design settles. Push reading
 into subagents: a design that needs twenty files read is a subagent report,
-not twenty Reads. Every prompt sent here carries the advisor contract from `dispatch-contracts.md`, copied verbatim. A run that will change a screen writes or updates the jobs
+not twenty Reads, unless the run has cut `reads-in-place` (references/cuts.md). Every prompt sent here carries the advisor contract from `dispatch-contracts.md`, copied verbatim. A run that will change a screen writes or updates the jobs
 in that screen's file (`ui-gate/<screen>.json`, `ui-gate.md`) here, with the
 person: what they come to the screen to do, in rank order. Write
 `specs/<date>-<slug>-design.md`. Board: `decided`
@@ -299,7 +299,7 @@ only, since its bytes pass through the tool call. Board: `produced` for the resu
 branch, `next` for the first thing the next session does, and the Deferred
 tab filled.
 
-Then write the run's short version, the band at the top of its desk page, in
+Write the run's short version next, the band at the top of its desk page, in
 plain words, and name every code the run used:
 
 ```
@@ -307,3 +307,20 @@ python3 "$PIPE" story <slug> --happened "<what happened, one line>" --happened "
         --stands "<where it stands, one line>" --needs-you "<what waits on Sachit>|<why>"
 python3 "$PIPE" story <slug> --term "S3=the third slice of the build"
 ```
+
+Last, once `ready` is 0 and everything above is written, committed and pushed,
+start the watch on the pull request's checks:
+
+```
+python3 "$PIPE" watch-pr <slug> --pr N
+```
+
+In the background, with `run_in_background`; in the foreground in a session a
+runner started. It comes last because once it has opened, only
+`watch-pr <slug> --push` moves the branch on origin. A run without a pull
+request on GitHub starts no watch. On exit 8, reproduce the failure here, fix
+it test-first, commit once, `--push`, and start it again; on 9, resolve the
+merge the same way. `phase <slug> 9 done` comes after exit 0, and refuses while
+GitHub says the pull request is red, waiting, a draft or in conflict, and while
+a commit made here, other than the board's own, is not on it. Every exit code:
+`SKILL.md` § When a run watches its pull request.

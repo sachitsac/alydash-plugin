@@ -141,8 +141,9 @@ import {
 } from './lib/runner.mjs';
 import { isAlive, pulseBody, startedOf } from './lib/watch.mjs';
 import { gitFacts, lastReplyText } from './lib/outcome.mjs';
-import { AGENT, SENDS_VERSION, diedBeat, endedBeat, itemRetry, replyLine, runName, runStartOf, sendsPrompt } from './lib/session.mjs';
+import { AGENT, REPLY_LINE_MAX, SENDS_VERSION, diedBeat, endedBeat, itemRetry, replyLine, runName, runStartOf, sendsPrompt } from './lib/session.mjs';
 import { branchFor, gitAuthEnv, withoutSecrets, wrapUpPlan } from './lib/wrap-up.mjs';
+import { mergesPullRequest, NEVER_MERGES, STOPPED_EXIT, WATCH_ASKED_EXIT, watchHanded, watchKey, watchPrompt, watchToKeep, watchedBranch, watchedRun } from './lib/pr-watch.mjs';
 import {
   DONE_PATH,
   DONE_RETRY_MS,
@@ -541,9 +542,23 @@ function foreground(command, args, { cwd, env, until = null }) {
 // `claude` in the foreground and waits for it to exit, as it always did:
 // the laptop worker passes none.
 //
+// ALYDAS-1049, S5. A watch on the run's pull request (`pipeline.py watch-pr`)
+// is waited at as a hold is: the session has ended, the runner watches, and
+// the session is resumed with what the watch came to. It never pauses a
+// machine, since checks end by themselves; the fix limit's question is a hold
+// (`--runner`: raised by the loop's own `hold`, which may pause). A session
+// that comes back to the same outcome with nothing done is not resumed again.
+//
+// The watch the session itself started may outlive it for a moment, and only
+// one watches at a time. So a watch that is refused (exit 2) while the ledger
+// still waits is tried again for `watchBusy.forMs`, and then given up on with
+// why, on the run's own log.
+//
 // ALYDAS-1029, S2. With `model`, every session carry resumes runs on it (a
 // sandbox machine always passes one); without, none is named (the laptop).
-export async function carry({ worktree, session, env = process.env, outcome = null, leaveOpen = false, holdFor = null, runResumed = null, model = null }) {
+const WATCH_REFUSED_EXIT = 2;
+const WATCH_BUSY = Object.freeze({ forMs: 60_000, everyMs: 5_000 });
+export async function carry({ worktree, session, env = process.env, outcome = null, leaveOpen = false, holdFor = null, runResumed = null, model = null, watchBusy = WATCH_BUSY }) {
   const lines = [];
   // F6 of the fix pass after Gate 8. A resume is said as it happens, before
   // the session runs, and is not kept among the lines carry ends with: main
@@ -553,6 +568,14 @@ export async function carry({ worktree, session, env = process.env, outcome = nu
   const dataDir = dataDirOf(env);
   const resumed = (args) => (runResumed === null ? foreground('claude', args, { cwd: worktree, env }) : runResumed(args, { cwd: worktree, env }));
   let last = null;
+  let lastWatch = null;
+  // The run's watch as its ledger has it now, and the resume it asks for.
+  const here = async () => headBranchOf((await git(worktree, ['symbolic-ref', '-q', 'HEAD'], 5_000)).out);
+  const watchNow = (slug) => ledgersIn(worktree).find((one) => one.run?.slug === slug)?.run?.watch ?? null;
+  const past = () => {
+    const before = dataDir === null ? null : endRecordOf(dataDir, session);
+    if (before !== null) writePrivateJson(lastFileOf(dataDir, session), { ...before, used: true });
+  };
   const ends = async (ended, line, reply = null, prUrl = null) => {
     if (dataDir !== null && leaveOpen) {
       const record = endRecordOf(dataDir, session);
@@ -577,6 +600,30 @@ export async function carry({ worktree, session, env = process.env, outcome = nu
   };
   for (;;) {
     const held = heldPhase(ledgersIn(worktree));
+    const watched = held === null ? watchToKeep(ledgersIn(worktree), await here()) : null;
+    if (watched !== null) {
+      say(`Watching the checks of pull request #${watched.pr} in place of the session.`);
+      const watching = async () => (await foreground('python3', [PIPELINE_SCRIPT, '--root', watched.root, 'watch-pr', watched.slug, '--runner'], { cwd: worktree, env: holdEnv })).code;
+      const refused = (one) => one === WATCH_REFUSED_EXIT && watchNow(watched.slug)?.state === 'watching';
+      let code = await watching();
+      for (const end = Date.now() + watchBusy.forMs; refused(code) && Date.now() < end; code = await watching()) await sleep(watchBusy.everyMs);
+      if (refused(code)) {
+        const why = `The checks of pull request #${watched.pr} are not watched any more: another watch of this run was still going, or Phase 9 is not open, and the runner's own was refused for ${Math.round(watchBusy.forMs / 1000)} seconds.`;
+        await logOnRun(watched, why, { worktree, env: holdEnv });
+        return ends('unanswered', `${why} The session is not resumed.`);
+      }
+      if (code === WATCH_ASKED_EXIT) continue;
+      if (code === STOPPED_EXIT) return ends('stopped', 'The run was stopped on the desk while its checks were watched, so the session is not resumed.');
+      const watch = watchNow(watched.slug);
+      const prompt = watch?.state === 'watching' || watch?.state === 'pushed' ? null : watchPrompt(watch, watched.slug);
+      if (prompt === null) return ends('unanswered', `The watch on pull request #${watched.pr} ended with nothing to carry on with (${code ?? 'no exit code'}), so the session is not resumed.`);
+      if (watchKey(watch) === lastWatch) return ends('held-again', `The watch on pull request #${watched.pr} came to the same thing again after the session resumed, so the runner stops here.`);
+      lastWatch = watchKey(watch);
+      say(`The watch on pull request #${watched.pr} ended; resuming session ${session}.`);
+      past();
+      await resumed(resumeArgs(prompt, session, model));
+      continue;
+    }
     if (held === null) {
       const record = dataDir === null ? null : endRecordOf(dataDir, session);
       const why = carryOnReason(record, { held: false });
@@ -603,7 +650,10 @@ export async function carry({ worktree, session, env = process.env, outcome = nu
       // F8d: only a pull request that counts, on a branch that is the run's
       // (`sessionPullRequest`). With no start known, GitHub is not asked and
       // the session is resumed, as before the first fix pass.
-      const delivered = await sessionPullRequest(worktree, env, { dataDir, session, unknownStart: 'skip' });
+      // ALYDAS-1049. Not while its watch handed it something to fix: the
+      // pull request is there, and the work on it is not done.
+      const fixing = watchHanded(ledgersIn(worktree), await here());
+      const delivered = fixing ? { start: { at: 0 }, pullRequest: false, url: null } : await sessionPullRequest(worktree, env, { dataDir, session, unknownStart: 'skip' });
       if (delivered.start.at === null && !lines.includes(CARRY_START_UNKNOWN)) lines.push(CARRY_START_UNKNOWN);
       if (delivered.unsaid === true && !lines.includes(FIELDS_MISSING)) lines.push(FIELDS_MISSING);
       if (delivered.pullRequest === true) {
@@ -640,13 +690,15 @@ export async function carry({ worktree, session, env = process.env, outcome = nu
     if (outcome === 'unanswered') {
       return ends('unanswered', `The hold on phase ${held.n} ended with no answer to carry on with, so the session is not resumed.`);
     }
-    const prompt = answerPrompt(outcome, held.n, lastDecision(eventsOf(ledger.path), held.n));
+    // ALYDAS-1049. The fix limit's question: what the watch asks for next.
+    const watch = phase?.n === 9 && outcome === 'sent-back' ? watchNow(held.slug) : null;
+    const prompt = (watch === null ? null : watchPrompt(watch, held.slug)) ?? answerPrompt(outcome, held.n, lastDecision(eventsOf(ledger.path), held.n));
+    if (watch !== null) lastWatch = null;
     say(`Phase ${held.n} was answered on the desk; resuming session ${session}.`);
     // ALYDAS-752, S2. The end record there is of the turn that ended at this
     // hold (the hold's own command was what it left running): it is not acted
     // on once the session has been resumed past it.
-    const before = dataDir === null ? null : endRecordOf(dataDir, session);
-    if (before !== null) writePrivateJson(lastFileOf(dataDir, session), { ...before, used: true });
+    past();
     await resumed(resumeArgs(prompt, session, model));
   }
 }
@@ -658,6 +710,36 @@ export async function carry({ worktree, session, env = process.env, outcome = nu
 // A command to its end: whether it succeeded, and what it printed.
 // The words `wrapUp` says a refused push with, before git's reason.
 const GIT_REFUSED = 'git refused the push: ';
+// ALYDAS-1049. Work committed on a watched branch that its watch never pushed:
+// where it went, or that it went nowhere. The machine is deleted after this.
+const keptAside = (branch, aside) => `Work committed on ${branch} was not pushed by the watch on its pull request, so it is not in it. It is on origin as ${aside}.`;
+const keptNowhere = (branch, why) => `Work committed on ${branch} was not pushed by the watch on its pull request, and origin refused it under another name too. It is only on this machine, and goes when the machine is deleted.${why === '' ? '' : ` ${why}`}`;
+
+// A line on the run's own log, which its page shows, by pipeline.py's `log`.
+// Its failure is nothing: what called this says the same on its own output.
+const logOnRun = ({ root, slug }, note, { worktree, env }) =>
+  ran('python3', [PIPELINE_SCRIPT, '--root', root, 'log', slug, note, '--phase', '9', '--kind', 'escalated'], { cwd: worktree, env, timeout: 180_000 });
+
+// Whether `branch` had a watch opened in this checkout, asked of the branch
+// itself: with another one checked out its ledger is not in the folder. The
+// ledger committed on it may be from before the watch, so the watch's own
+// lock (pipeline.py cmd_watch_pr) is what says one was opened.
+async function watchedElsewhere(local, branch) {
+  const dir = await local(['rev-parse', '--absolute-git-dir']);
+  let locks = [];
+  try {
+    locks = readdirSync(dir ?? '').flatMap((name) => /^alydash-watch-(.+)\.lock$/.exec(name)?.[1] ?? []);
+  } catch {}
+  if (locks.length === 0) return false;
+  const files = ((await local(['ls-tree', '-r', '--name-only', `refs/heads/${branch}`])) ?? '').split('\n');
+  for (const file of files.filter((one) => /(?:^|\/)boards\/[^/]+\.json$/.test(one) && locks.some((slug) => one.endsWith(`-${slug}.json`)))) {
+    try {
+      const run = JSON.parse((await local(['show', `refs/heads/${branch}:${file}`])) ?? 'null');
+      if (run?.branch === branch && locks.includes(run.slug)) return true;
+    } catch {}
+  }
+  return false;
+}
 
 function ran(command, args, { cwd, env, timeout = 60_000 }) {
   return new Promise((resolve) => {
@@ -705,6 +787,12 @@ export async function wrapUp({ worktree, session = '', env = process.env }) {
   const withToken = { ...env, GIT_TERMINAL_PROMPT: '0', ...gitAuthEnv(await local(['remote', 'get-url', 'origin']), token, env) };
   const toOrigin = (args) => ran('git', ['-C', worktree, ...args], { env: withToken, timeout: 120_000 });
 
+  // The line that says why a push was refused: git's own error, or the ref it rejected.
+  const refusedWhy = (err) => {
+    const said = err.split('\n').map((line) => line.trim()).filter((line) => line !== '');
+    return withoutSecrets(said.find((line) => /^(fatal|error): |\[(remote )?rejected\]/.test(line)) ?? said[0] ?? '', token).slice(0, 300);
+  };
+
   await toOrigin(['fetch', '--quiet', 'origin']);
   const originHead = await local(['symbolic-ref', '--short', '-q', 'refs/remotes/origin/HEAD']);
   const dataDir = dataDirOf(env);
@@ -720,6 +808,46 @@ export async function wrapUp({ worktree, session = '', env = process.env }) {
     since: started.at,
   });
   const branch = head.branch;
+  // ALYDAS-1049. Once a watch has opened, `watch-pr --push` alone moves the
+  // branch on origin: a push here would start its checks again for a board
+  // commit, or carry past the watch what it refuses. The pull request is
+  // looked for at origin's commit, which is the one it holds. The rule is
+  // each branch's this step would push, not only the one checked out. What was
+  // committed on one beside its board is pushed under a name of its own, never
+  // over a branch that is there.
+  const aside = [];
+  const lostAside = [];
+  for (const one of [head, ...also]) {
+    if (one.onOrigin !== true || !(watchedBranch(ledgersIn(worktree), one.branch) || (one !== head && (await watchedElsewhere(local, one.branch))))) continue;
+    const theirs = `refs/remotes/origin/${one.branch}`;
+    const files = (await local(['diff', '--name-only', `${theirs}...${one.from}`])) ?? '';
+    if (files.split('\n').some((file) => file !== '' && !/(?:^|\/)boards\/[^/]+$/.test(file))) {
+      const tip = await local(['rev-parse', '--verify', '--quiet', `${one.from}^{commit}`]);
+      const plain = `${one.branch}-unpushed`;
+      const there = await local(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${plain}`]);
+      let name = there === tip ? plain : null;
+      let why = '';
+      for (const next of name !== null ? [] : [...(there === null ? [plain] : []), `${plain}-${String(tip).slice(0, 7)}`]) {
+        const pushed = await toOrigin(['push', '--quiet', 'origin', `${tip}:refs/heads/${next}`]);
+        if (pushed.ok) {
+          name = next;
+          break;
+        }
+        why = refusedWhy(pushed.err);
+      }
+      const said = name === null ? keptNowhere(one.branch, why) : keptAside(one.branch, name);
+      (name === null ? lostAside : aside).push(said);
+      const run = watchedRun(ledgersIn(worktree), one.branch);
+      if (run !== null) await logOnRun(run, said, { worktree, env: { ...env, ...(session === '' ? {} : { CLAUDE_CODE_SESSION_ID: session }) } });
+    }
+    Object.assign(one, { from: theirs, ahead: 0 });
+  }
+  lines.push(...aside, ...lostAside);
+  // The run's last word names it, before whatever else that is.
+  const lastWord = (reply) => {
+    const words = [...lostAside, ...aside, ...(reply === null ? [] : [reply])];
+    return words.length === 0 ? null : [...words.join(' ')].slice(0, REPLY_LINE_MAX).join('');
+  };
 
   const held = heldPhase(ledgersIn(worktree)) !== null;
   let state = named ? readJson(join(dataDir, 'sessions', `${session}.json`)) : null;
@@ -758,9 +886,7 @@ export async function wrapUp({ worktree, session = '', env = process.env }) {
     const pushed = await toOrigin(['push', '--quiet', 'origin', `${one.from}:refs/heads/${one.branch}`]);
     if (pushed.ok) continue;
     refused.push(one.branch);
-    // The line that says why: git's own error, or the ref it rejected.
-    const said = pushed.err.split('\n').map((line) => line.trim()).filter((line) => line !== '');
-    const why = withoutSecrets(said.find((line) => /^(fatal|error): |\[(remote )?rejected\]/.test(line)) ?? said[0] ?? '', token).slice(0, 300);
+    const why = refusedWhy(pushed.err);
     if (why !== '') lines.push(`${GIT_REFUSED}${why}`);
   }
   const delivered = (one) => one.onOrigin === true || (Number.isInteger(one.ahead) && one.ahead > 0 && !refused.includes(one.branch));
@@ -786,19 +912,19 @@ export async function wrapUp({ worktree, session = '', env = process.env }) {
         // before (the hook's, or carry's) already ended it with the facts of
         // before the push, and the desk takes a beat for a run already ended
         // (acknowledged, its ending kept, the facts written).
-        const told = await closeRun({ dataDir, session, worktree, start, desk: pinnedDesk(env), afterStop: true, prUrl });
+        const told = await closeRun({ dataDir, session, worktree, start, reply: lastWord(null), desk: pinnedDesk(env), afterStop: true, prUrl });
         if (told !== null && heardStop) lines.push(endedThere("The run was stopped on the desk after the session's last hook", 'this step', told.status));
         else if (told !== null) lines.push(toldThere(told.status));
       } else {
         // F4: with the pull request's address, when gh found one.
-        const closed = await closeRun({ dataDir, session, worktree, start, reply: plan.reply, desk: pinnedDesk(env), prUrl });
+        const closed = await closeRun({ dataDir, session, worktree, start, reply: lastWord(plan.reply), desk: pinnedDesk(env), prUrl });
         if (closed !== null) lines.push(endedThere("The session's run was still open on the desk", 'this step', closed.status));
       }
     } catch (error) {
       lines.push(`This step could not end the session's run on the desk: ${errorText(error)}`);
     }
   }
-  return { code: plan.code, lines: [...lines, plan.line] };
+  return { code: lostAside.length > 0 ? 1 : plan.code, lines: [...lines, plan.line] };
 }
 
 // ALYDAS-786, S4 (786 c3, a second way). The session's last reply, read off
@@ -1608,9 +1734,18 @@ async function gitCredential(scope, operation) {
 // `runner.mjs gh <the real gh> <its arguments>`: what the `gh` first on a
 // sandbox session's PATH runs. gh reads no git credential helper, so it is
 // handed the hour's token in its own environment, asked of the desk for this
-// one call.
+// one call. ALYDAS-1049: unless this call was handed one already. The desk
+// gives a run 60 an hour, and a watch makes hundreds of calls, so the watch
+// asks once (`gh auth token`, which prints the one it is handed) and hands it
+// on in the environment of each call, never in a file.
 async function gh(real, args) {
-  const got = await hourOfGitHub(process.env);
+  // ALYDAS-1049. A machine's token can merge; a run never does.
+  if (mergesPullRequest(args)) {
+    process.stderr.write(`${HELPER_SAYS}${NEVER_MERGES}\n`);
+    return 1;
+  }
+  const handed = String(process.env.GH_TOKEN ?? '').trim();
+  const got = credentialLines(handed) === null ? await hourOfGitHub(process.env) : { token: handed };
   if (got.token === null) {
     process.stderr.write(`${HELPER_SAYS}${got.why}\n`);
     return 1;
@@ -1669,7 +1804,8 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
   // and everything it runs but the session, lets go of the pickup's answer
   // and the Claude sign-in.
   const base = { ...env };
-  for (const name of [PICKED_UP, PICKUP_FAILED, ...SANDBOX_SESSION_ENV]) delete process.env[name];
+  // And of any GitHub token the unit held, which `gh` would use past its hour.
+  for (const name of [PICKED_UP, PICKUP_FAILED, 'GH_TOKEN', ...SANDBOX_SESSION_ENV]) delete process.env[name];
 
   // `why` is said with it: the line a person reads on the machine's console.
   const shutDown = async (why) => {
@@ -1902,9 +2038,11 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
     let seen = null;
     while (!gone) {
       const ledgers = ledgersIn(state.worktree);
-      const held = heldPhase(ledgers);
+      // ALYDAS-1049. A session whose watch is waiting is ended as one at a hold is.
+      const watched = heldPhase(ledgers) === null ? watchToKeep(ledgers, headBranchOf((await git(state.worktree, ['symbolic-ref', '-q', 'HEAD'], 5_000)).out)) : null;
+      const held = heldPhase(ledgers) ?? watched;
       const phase = held === null ? null : (ledgers.find((one) => one.run?.slug === held.slug)?.run?.phases?.find((one) => one?.n === held.n) ?? null);
-      const ask = typeof phase?.hold?.ask === 'string' ? phase.hold.ask : '';
+      const ask = watched !== null ? watched.ask : typeof phase?.hold?.ask === 'string' ? phase.hold.ask : '';
       const stateFile = join(dataDir, 'sessions', `${state.session}.json`);
       const turn = { record: endRecordOf(dataDir, state.session), state: readJson(stateFile), session: state.session };
       const now = Date.now();
@@ -1918,7 +2056,7 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
       }
       seen = holdLook(seen, { held, ask, turnOver: turnOverAtHold({ held, ...turn }), now }, times);
       if (seen.end !== null) {
-        say(endsAtHoldSays(seen.end, { n: held.n, openMs: times.openMs }));
+        say(watched !== null ? `The run waits on the checks of pull request #${watched.pr}, so the machine ends the session and watches them itself.` : endsAtHoldSays(seen.end, { n: held.n, openMs: times.openMs }));
         for (const signal of ['SIGTERM', 'SIGKILL']) {
           try {
             process.kill(-child.pid, signal);
