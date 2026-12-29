@@ -131,6 +131,9 @@ export function sandboxEnv(
   base: Env,
   given: { credentials: string; start: { id: string; item: string; budgetUsd: number | null }; desk: string; shims: string },
 ): Record<string, string>;
+export function foldersOf(path: string | undefined, parting?: string): string[];
+export function pathWith(first: string, path: string | undefined, parting?: string): string;
+export function ghShim(given: { node: string; script: string; path: string; real: string }): string;
 export function cloneUrlOf(repository: string): string;
 export function credentialScope(url: string): string | null;
 export function credentialWanted(operation: string, input: string, scope: string): boolean;

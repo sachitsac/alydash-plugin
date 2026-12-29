@@ -25,7 +25,7 @@
 // tests/plugin/sandbox.test.ts can hold it as tables. runner.mjs is the
 // processes, the network, the clock and the files.
 
-import { isAbsolute } from 'node:path';
+import { delimiter, isAbsolute } from 'node:path';
 import { REPLY_LINE_MAX, STATES_BUDGET } from './session.mjs';
 import { DEFAULT_MODEL, PIPELINE_SCRIPT, claudeEnv, modelOr, startOf } from './runner.mjs';
 import { WRAP_UP_FOLLOWS } from './carry-on.mjs';
@@ -579,9 +579,20 @@ export function sandboxEnv(base, { credentials, start, desk, shims }) {
   const env = claudeEnv(from, { credentials, start, desk });
   delete env[STATES_BUDGET];
   if (env.ALYDASH_RUN_BUDGET !== '') env[STATES_BUDGET] = '1';
-  const path = String(base?.PATH ?? '').split(':').filter((dir) => dir !== '' && dir !== shims);
-  return { ...env, PATH: [shims, ...path].join(':'), [WRAP_UP_FOLLOWS]: '1' };
+  return { ...env, PATH: pathWith(shims, base?.PATH), [WRAP_UP_FOLLOWS]: '1' };
 }
+
+// ALYDAS-1110. A PATH's folders, and one with `first` ahead of the rest, once.
+// Parted by what the system parts them by: a colon, and on Windows, where a
+// folder's own name holds one, a semicolon.
+export const foldersOf = (path, parting = delimiter) => String(path ?? '').split(parting).filter((dir) => dir !== '');
+export const pathWith = (first, path, parting = delimiter) => [first, ...foldersOf(path, parting).filter((dir) => dir !== first)].join(parting);
+
+// The plugin's own `gh`: this script's `gh` command, handed the real one and
+// what it was asked. Run by the Node at hand, with no shell (ALYDAS-1110), and
+// in the process it was started as, so a signal to it is a signal to the call.
+export const ghShim = ({ node, script, path, real }) =>
+  `#!${node}\nprocess.argv = [process.execPath, ${JSON.stringify(path)}, 'gh', ${JSON.stringify(real)}, ...process.argv.slice(2)];\nimport(${JSON.stringify(script)});\n`;
 
 // The repository's address on GitHub. No token is ever part of it.
 export const cloneUrlOf = (repository) => `https://github.com/${repository}.git`;

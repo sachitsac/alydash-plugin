@@ -292,6 +292,8 @@ export function resumeArgs(prompt, sessionId, model = null) {
 // `waits_on_a_hold` reads it: blocked, with a `hold` the hold command wrote
 // (a phase blocked by hand has none). `ledgers` is `[{ path, run }]`, each
 // ledger at `<root>/boards/<date>-<slug>.json`; the first that waits wins.
+export const hasLiveRun = (ledgers, branch) =>
+  branch !== '' && ledgers.some(({ run }) => typeof run?.slug === 'string' && run.slug !== '' && run.branch === branch && !['done', 'skipped'].includes(run.phases?.find?.((phase) => phase?.n === 9)?.status));
 export function heldPhase(ledgers) {
   for (const { path, run } of ledgers ?? []) {
     if (run === null || typeof run !== 'object' || typeof run.slug !== 'string' || !Array.isArray(run.phases)) continue;

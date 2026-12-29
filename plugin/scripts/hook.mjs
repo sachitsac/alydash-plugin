@@ -155,7 +155,6 @@ import {
   pulseBody,
   pulseEnds,
   sessionProcess,
-  startedOf,
   tickDue,
   tickTimeout,
   watchStep,
@@ -358,7 +357,7 @@ async function send(sendFile) {
 async function ensureWatcher(watchFile, job, subagents = null) {
   const now = Date.now();
   if (!needsWatcher(readJson(watchFile), now)) return;
-  const session = await sessionProcess();
+  const session = sessionProcess();
   if (session === null) return;
   const nonce = randomUUID();
   const claim = { ...job, ...session, nonce, at: now, watcher: null };
@@ -377,7 +376,7 @@ async function ensureWatcher(watchFile, job, subagents = null) {
     stdio: 'ignore',
   });
   child.unref();
-  // The watcher's pid, so the next hook sees it running without asking `ps`.
+  // The watcher's pid, so the next hook sees it running.
   // Only while the claim is still this hook's.
   if (Number.isInteger(child.pid) && readJson(watchFile)?.nonce === nonce) {
     writePrivateJson(watchFile, { ...claim, watcher: child.pid });
@@ -432,6 +431,17 @@ function runTick(cwd) {
   });
 }
 
+// ALYDAS-1110. Whether the session is on a pipeline run, by the rule `tick`
+// itself goes by: a ledger in the checkout records its branch and has not
+// ended. Ledgers of other runs come with a repository, and are not its.
+async function onLiveRun(cwd) {
+  if (!process.env.ALYDASH_RUN_START || typeof cwd !== 'string' || cwd === '') return false;
+  const branch = await git(cwd, ['branch', '--show-current']);
+  if (!branch) return false;
+  const [{ ledgersIn }, { hasLiveRun }] = await Promise.all([import('./runner.mjs'), import('./lib/runner.mjs')]);
+  return hasLiveRun(ledgersIn((await git(cwd, ['rev-parse', '--show-toplevel'])) ?? cwd), branch);
+}
+
 async function watch(watchFile, nonce, subagents = null) {
   let lastPulseAt = null;
   // ALYDAS-1029, S8. The tick in flight, if any.
@@ -442,8 +452,6 @@ async function watch(watchFile, nonce, subagents = null) {
     const step = watchStep({ job, nonce, state, now: Date.now(), lastPulseAt });
     if (step === 'exit') break;
     if (step === 'pulse') {
-      // A pid that started at another time is another process.
-      if ((await startedOf(job.pid)) !== job.started) break;
       const { entry } = liveCredential(job.dataDir, job.repo, job.desk);
       // ALYDAS-379, S2. A desk without runs has no run to keep alive.
       if (!entry || !sendsHeartbeat(entry)) break;
@@ -452,7 +460,7 @@ async function watch(watchFile, nonce, subagents = null) {
       const told = toldNow(readJson(join(job.dataDir, TOLD_FILE)));
       // ALYDAS-1029, S8. Started before the pulse is sent and not awaited, so
       // a slow push never holds up a pulse.
-      if (tickDue({ runStart: process.env.ALYDASH_RUN_START, cwd: job.cwd, running: ticking !== null })) {
+      if (tickDue({ runStart: process.env.ALYDASH_RUN_START, cwd: job.cwd, running: ticking !== null, ledger: await onLiveRun(job.cwd) })) {
         ticking = runTick(job.cwd).then(() => {
           ticking = null;
         });

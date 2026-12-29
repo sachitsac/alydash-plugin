@@ -100,7 +100,7 @@ import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { accessSync, appendFileSync, chmodSync, closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CARRY_ON_TRIES, GAVE_UP, carriedOn, carryOnPrompt, carryOnReason, closingBeat } from './lib/carry-on.mjs';
 import { CREDENTIALS_FILE, ensurePrivateDir, isLive, pickCredential, pluginDataDir, readCredentials, saveCredential, sendsHeartbeat, writePrivateJson } from './lib/credentials.mjs';
 import { deskUrl, getJson, postJson } from './lib/desk.mjs';
@@ -139,7 +139,7 @@ import {
   startOf,
   worktreePath,
 } from './lib/runner.mjs';
-import { isAlive, pulseBody, startedOf } from './lib/watch.mjs';
+import { identityOf, isAlive, isStillThere, pulseBody, sinceStart, startedOf } from './lib/watch.mjs';
 import { gitFacts, lastReplyText } from './lib/outcome.mjs';
 import { AGENT, REPLY_LINE_MAX, SENDS_VERSION, diedBeat, endedBeat, itemRetry, replyLine, runName, runStartOf, sendsPrompt } from './lib/session.mjs';
 import { branchFor, gitAuthEnv, withoutSecrets, wrapUpPlan } from './lib/wrap-up.mjs';
@@ -181,6 +181,9 @@ import {
   credentialScope,
   credentialWanted,
   pickupOf,
+  foldersOf,
+  ghShim,
+  pathWith,
   sandboxEnv,
   gaveUpReason,
   selfStopMs,
@@ -297,7 +300,8 @@ export async function stop({ env = process.env, dataArg, cwd = process.cwd() } =
 // The run ledgers in a worktree: `<root>/boards/<date>-<slug>.json`, the root
 // one or two folders down (`docs`, `docs/superpowers`), as the pipeline is
 // told it with `--root`. Each with its events, `<ledger>.events.jsonl`.
-export function ledgersIn(worktree) {
+export const ledgersIn = (worktree) => ledgerFilesIn(worktree).map((path) => ({ path, run: readJson(path) }));
+export function ledgerFilesIn(worktree) {
   const dirs = (at) => {
     try {
       return readdirSync(at).filter((name) => !name.startsWith('.') && name !== 'node_modules' && statSync(join(at, name)).isDirectory());
@@ -314,7 +318,7 @@ export function ledgersIn(worktree) {
     } catch {
       continue;
     }
-    for (const name of names) found.push({ path: join(root, 'boards', name), run: readJson(join(root, 'boards', name)) });
+    for (const name of names) found.push(join(root, 'boards', name));
   }
   return found;
 }
@@ -1247,8 +1251,9 @@ function notFetched(item, why) {
 
 // A worktree beside the repository at origin's default branch, detached: the
 // session makes its own branch.
-async function makeWorktree(root, path) {
-  await git(root, ['fetch', '--quiet', 'origin']);
+async function makeWorktree(root, path, stale = () => {}) {
+  const fetched = await git(root, ['fetch', '--quiet', 'origin']);
+  if (!fetched.ok) stale(fetched.err.split('\n')[0]);
   const head = await git(root, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], 5_000);
   let base = head.ok && head.out !== '' ? head.out : null;
   for (const candidate of base === null ? ['origin/main', 'origin/master'] : []) {
@@ -1315,6 +1320,19 @@ async function work(jobFile, nonce) {
   // Every tick: leave when the job is no longer ours, stop each session this
   // repository's workers began whose run has ended, and (S7) wait at the hold
   // of each that ended at one. One tick at a time, so nothing is begun twice.
+  //
+  // ALYDAS-1110. `mayEnd` are the processes this worker may signal: those it
+  // started and has looked at since, those /proc says are the same, and those
+  // the session's own watcher is watching. Where there is no /proc, a pid
+  // filed by a worker before this one could be another program's by now.
+  const mayEnd = new Set();
+  //
+  // A resumed session is a carry's child: the carry is filed, the session is
+  // what is watched, and ending it ends the carry (it asks the desk first).
+  const watchedPid = (began) => {
+    const watch = readJson(join(job.dataDir, 'sessions', `${began.session}.watch.json`));
+    return watch !== null && isStillThere(watch.pid, watch.started) && isAlive(watch.watcher) ? watch.pid : null;
+  };
   let leaving = false;
   let ticking = false;
   const tick = setInterval(async () => {
@@ -1328,20 +1346,28 @@ async function work(jobFile, nonce) {
     try {
       for (const [id, began] of Object.entries(seenOf())) {
         if (!began || !Number.isInteger(began.pid) || began.done) continue;
-        const running = isAlive(began.pid) && (await startedOf(began.pid)) === began.started;
-        if (!running) {
-          await afterSession(id, began);
+        const who = identityOf(began.pid, began.started, { seen: mayEnd.has(began.pid) });
+        if (who === 'gone' || who === 'other') {
+          const group = who === 'gone' && (mayEnd.has(began.pid) || sinceStart(began.started));
+          mayEnd.delete(began.pid);
+          await afterSession(id, began, { group });
           continue;
         }
+        if (who === 'same' || watchedPid(began) === began.pid) mayEnd.add(began.pid);
         if (!runEnded(readJson(join(job.dataDir, 'sessions', `${began.session}.json`)))) continue;
+        const pid = mayEnd.has(began.pid) ? began.pid : began.carried ? watchedPid(began) : null;
+        file(id, { ...began, done: true });
+        if (pid === null) {
+          logLine(files, `the run of ${id} ended on the desk, and process ${began.pid} was left alone: this worker did not start it, and cannot tell that it is the session's`);
+          continue;
+        }
         try {
-          process.kill(-began.pid, 'SIGTERM');
+          process.kill(-pid, 'SIGTERM');
         } catch {
           try {
-            process.kill(began.pid, 'SIGTERM');
+            process.kill(pid, 'SIGTERM');
           } catch {}
         }
-        file(id, { ...began, done: true });
         logLine(files, `stopped the session for ${id}: its run ended on the desk`);
       }
     } finally {
@@ -1364,9 +1390,13 @@ async function work(jobFile, nonce) {
   // worker's life, so an answer given later still resumes the session.
   const revived = new Set();
   const outcomeFile = (id) => join(files.logs, `${id}.carry.json`);
-  async function afterSession(id, began) {
+  //
+  // ALYDAS-1110. `group` is false when the number may be a stranger's
+  // by now: the pid is another process's, or it was filed before the machine
+  // last started. The group of that number is then left alone.
+  async function afterSession(id, began, { group = true } = {}) {
     try {
-      process.kill(-began.pid, 'SIGTERM');
+      if (group) process.kill(-began.pid, 'SIGTERM');
     } catch {}
     const known = typeof began.worktree === 'string' && typeof began.session === 'string';
     const held = known ? heldPhase(ledgersIn(began.worktree)) : null;
@@ -1420,7 +1450,8 @@ async function work(jobFile, nonce) {
       return;
     }
     child.unref();
-    file(id, { ...began, pid: child.pid, started: await startedOf(child.pid), carried: held === null ? 'carry-on' : heldKey(held) });
+    mayEnd.add(child.pid);
+    file(id, { ...began, pid: child.pid, started: startedOf(child.pid), carried: held === null ? 'carry-on' : heldKey(held) });
     logLine(
       files,
       held === null
@@ -1600,7 +1631,8 @@ async function work(jobFile, nonce) {
       return;
     }
     child.unref();
-    file(id, { ...rest, pid: child.pid, started: await startedOf(child.pid) });
+    mayEnd.add(child.pid);
+    file(id, { ...rest, pid: child.pid, started: startedOf(child.pid) });
     logLine(files, `began ${id} as session ${began.session} in ${began.worktree}`);
   }
 
@@ -1661,7 +1693,7 @@ async function work(jobFile, nonce) {
       path = worktreePath(job.root, taken.id);
       if (unbegun && existsSync(path)) await clearWorktree(job.root, path);
       if (existsSync(path)) throw new Error(`${path} is there already`);
-      await makeWorktree(job.root, path).catch(async (error) => {
+      await makeWorktree(job.root, path, (why) => logLine(files, `origin could not be fetched for ${taken.id}, so it begins from what was fetched before: ${why}`)).catch(async (error) => {
         await clearWorktree(job.root, path);
         throw error;
       });
@@ -1759,8 +1791,8 @@ async function gh(real, args) {
 
 // The first `gh` on PATH that is not the plugin's own.
 function realGh(path, shims) {
-  for (const dir of String(path ?? '').split(':')) {
-    if (dir === '' || dir === shims) continue;
+  for (const dir of foldersOf(path)) {
+    if (dir === shims) continue;
     try {
       accessSync(join(dir, 'gh'), constants.X_OK);
       return join(dir, 'gh');
@@ -1841,10 +1873,10 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
   const real = realGh(env.PATH, files.bin);
   if (real === null) rmSync(join(files.bin, 'gh'), { force: true });
   else {
-    writeFileSync(join(files.bin, 'gh'), `#!/bin/sh\nexec "${process.execPath}" "${self}" gh "${real}" "$@"\n`, { mode: 0o700 });
+    writeFileSync(join(files.bin, 'gh'), ghShim({ node: process.execPath, script: pathToFileURL(self).href, path: self, real }), { mode: 0o700 });
     chmodSync(join(files.bin, 'gh'), 0o700);
   }
-  process.env.PATH = [files.bin, ...String(env.PATH ?? '').split(':').filter((dir) => dir !== '' && dir !== files.bin)].join(':');
+  process.env.PATH = pathWith(files.bin, env.PATH);
   const sessionEnv = sandboxEnv(base, { credentials, desk: pickup.desk, start: pickup.start, shims: files.bin });
 
   // Gate 8 (correctness 12). The desk's done takes the run's token away as
@@ -2111,12 +2143,12 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
     const filed = [
       { pid: of.pid, started: of.started },
       { pid: watch?.pid, started: watch?.started },
-    ].filter((one) => Number.isInteger(one.pid) && one.pid > 0 && one.pid !== process.pid);
+    ].filter((one) => Number.isInteger(one.pid) && one.pid > 0 && one.pid !== process.pid && sinceStart(one.started));
     let said = false;
     for (;;) {
       let alive = null;
       for (const one of filed) {
-        if (isAlive(one.pid) && (await startedOf(one.pid)) === one.started) alive = one;
+        if (isStillThere(one.pid, one.started)) alive = one;
       }
       if (alive === null) return;
       if (!said) say(`Process ${alive.pid}, this run's session is still at work, so nothing is launched, resumed or wrapped up until it is gone.`);
@@ -2142,7 +2174,8 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
         for (const signal of ['SIGTERM', 'SIGKILL']) {
           let alive = false;
           for (const one of filed) {
-            if (!isAlive(one.pid) || (await startedOf(one.pid)) !== one.started) continue;
+            // Only what /proc says is the one filed (ALYDAS-1110).
+            if (identityOf(one.pid, one.started) !== 'same') continue;
             alive = true;
             for (const target of [-one.pid, one.pid]) {
               try {
@@ -2290,7 +2323,7 @@ export async function sandbox({ env = process.env, gaveUp = false } = {}) {
     await step('session-started');
     const { child, exited, error } = await spawnSession({ prompt, session: state.session, worktree: state.worktree, env: runEnv(), log: join(files.logs, 'session.log'), model: runModel() });
     if (child === null) return await fail(`Claude Code could not be started on the machine: ${errorText(error)}`, state.session);
-    write({ ...state, step: 'launched', pid: child.pid, started: await startedOf(child.pid) });
+    write({ ...state, step: 'launched', pid: child.pid, started: startedOf(child.pid) });
     say(`Began ${pickup.start.id} as session ${state.session} in ${state.worktree}.`);
     // The machine's own run for the setup is ended as soon as the session's
     // run is on the desk, and not before: the start always has a run open.

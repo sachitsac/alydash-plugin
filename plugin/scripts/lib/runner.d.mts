@@ -52,6 +52,7 @@ export function claimEnds(reply: { status: number } | null | undefined): boolean
 export const PIPELINE_SCRIPT: string;
 export function resumeArgs(prompt: string, sessionId: string, model?: string | null): string[];
 export type HeldPhase = { root: string; slug: string; n: number; attempt: number };
+export function hasLiveRun(ledgers: ReadonlyArray<{ path: string; run: unknown }>, branch: string): boolean;
 export function heldPhase(ledgers: ReadonlyArray<{ path: string; run: unknown }> | null | undefined): HeldPhase | null;
 export type HoldOutcome = 'closed' | 'sent-back' | 'unanswered';
 export function holdOutcome(phase: unknown): HoldOutcome;

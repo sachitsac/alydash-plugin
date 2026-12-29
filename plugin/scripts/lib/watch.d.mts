@@ -22,12 +22,18 @@ export type WatchJob = {
 };
 
 export function isAlive(pid: number): boolean;
-export function startedOf(pid: number): Promise<string | null>;
-export function parseProcess(line: string | null): { ppid: number; name: string } | null;
+export const SETTLE_MS: number;
+type Found = { name: string; ppid: number; ticks: string };
+export function parseStat(text: string): Found | null;
+export function startedOf(pid: number, platform?: string): string | null;
+type How = { platform?: string; alive?: (pid: number) => boolean; seen?: boolean };
+export function sinceStart(started: string | null | undefined): boolean;
+export function identityOf(pid: number, started: string | null | undefined, how?: How): 'same' | 'other' | 'gone' | 'unsure';
+export function isStillThere(pid: number, started: string | null | undefined, how?: How): boolean;
 export function sessionProcess(
   from?: number,
-  lookup?: (pid: number) => Promise<string | null>,
-): Promise<{ pid: number; started: string } | null>;
+  how?: { platform?: string; lookup?: (pid: number) => Pick<Found, 'name' | 'ppid'> | null },
+): { pid: number; started: string } | null;
 export function needsWatcher(current: Partial<WatchJob> | null, now: number, alive?: (pid: number) => boolean): boolean;
 export function watchStep(input: {
   job: Partial<WatchJob> | null;
@@ -36,11 +42,13 @@ export function watchStep(input: {
   now: number;
   lastPulseAt: number | null;
   alive?: (pid: number) => boolean;
+  still?: (pid: number, started: string | null | undefined, how?: How) => boolean;
 }): 'exit' | 'pulse' | 'wait';
 export function tickDue(input: {
   runStart: string | null | undefined;
   cwd: string | null | undefined;
   running: boolean;
+  ledger: boolean;
 }): boolean;
 export function pulseBody(state: Pick<SessionState, 'run'> & Partial<SessionState>, builders?: readonly PluginBuilder[] | null, the?: { told?: boolean }): {
   run: string;

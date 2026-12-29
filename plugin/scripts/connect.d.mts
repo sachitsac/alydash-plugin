@@ -19,7 +19,6 @@ export type WaitingState = {
   expiresAt: string;
   desk: string;
   repo: string;
-  pid?: number;
   // ALYDAS-379, S1: the scopes start asked for.
   scopes?: string[];
 };
@@ -51,7 +50,6 @@ export function poll(
     post?: (url: string, fields: Record<string, string>, options?: { timeoutMs?: number }) => Promise<DeskAnswer>;
     sleep?: (ms: number) => Promise<void>;
     now?: () => number;
-    pid?: number;
   },
 ): Promise<string>;
 

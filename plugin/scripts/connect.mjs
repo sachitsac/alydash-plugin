@@ -22,9 +22,9 @@
 // person sees is in one place, and the desk, the clock and the poller are
 // handed in by the suite (tests/plugin/connect.test.ts).
 
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync } from 'node:fs';
+import { readFileSync, readdirSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -201,40 +201,15 @@ function spawnDetachedPoller(stateFile) {
   }).unref();
 }
 
-// Whether `pid` is this script's poller for `stateFile`: a node process whose
-// command line is `<node> <this script> poll <that file>`. A pid is reused once
-// its process is gone, so nothing else is ever signalled.
-// One `ps` call with a generous timeout: on a loaded machine two calls at 2 s
-// each timed out, the poller was taken for a stranger, and it was left running
-// (CI, PR #70).
-function isOurPoller(pid, stateFile) {
-  try {
-    const command = execFileSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], {
-      encoding: 'utf8',
-      timeout: 10_000,
-    }).trim();
-    const tail = ` ${SELF} poll ${stateFile}`;
-    return command.endsWith(tail) && basename(command.slice(0, -tail.length)).startsWith('node');
-  } catch {
-    return false;
-  }
-}
-
 // Gate 8, COR-5. A retried connect ends the one before it for the same desk
-// and repository: its poller is stopped and its state removed, so retries do
-// not poll side by side and use up the desk's poll allowance.
+// and repository, so retries do not poll side by side and use up the desk's
+// poll allowance. ALYDAS-1110: by removing its state file and no more. Its
+// poller looks for that before it asks again, and leaves. Signalling it took
+// `ps`, to know it from a stranger with its pid.
 function supersede(dataDir, desk, repo) {
   for (const file of stateFilesIn(dataDir)) {
     const state = readState(file);
-    if (state?.state !== 'waiting' || state.desk !== desk || !sameRepo(state.repo ?? null, repo)) continue;
-    if (Number.isInteger(state.pid) && state.pid > 0 && isOurPoller(state.pid, file)) {
-      try {
-        process.kill(state.pid, 'SIGTERM');
-      } catch {
-        // already gone
-      }
-    }
-    rmSync(file, { force: true });
+    if (state?.state === 'waiting' && state.desk === desk && sameRepo(state.repo ?? null, repo)) rmSync(file, { force: true });
   }
 }
 
@@ -357,7 +332,7 @@ export function pollStep(answer) {
 // removed its state file.
 export async function poll(
   stateFile,
-  { post = postForm, sleep = realSleep, now = Date.now, pid = process.pid } = {},
+  { post = postForm, sleep = realSleep, now = Date.now } = {},
 ) {
   const state = readState(stateFile);
   if (state?.state !== 'waiting' || typeof state.device_code !== 'string') return state?.state ?? 'missing';
@@ -370,9 +345,6 @@ export async function poll(
     return next.state;
   };
   const superseded = () => readState(stateFile)?.device_code !== state.device_code;
-  // The pid, so a later start can find this poller and stop it.
-  if (!existsSync(stateFile)) return 'superseded';
-  writePrivateJson(stateFile, { ...state, pid });
 
   let interval = Math.max(1, Number(state.interval) || 5) * 1000;
   for (;;) {
@@ -389,6 +361,8 @@ export async function poll(
     } catch {
       answer = null;
     }
+    // Its place was taken while the desk answered: it files nothing.
+    if (superseded()) return 'superseded';
     const step = pollStep(answer);
     if (step.kind === 'pending') continue;
     if (step.kind === 'slow_down') {
