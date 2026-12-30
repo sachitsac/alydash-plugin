@@ -21,6 +21,13 @@
 // Read a piece at a time: the state keeps, for each file, how far it has been
 // read and the last few message ids, so a hook reads only what was appended
 // since the one before.
+//
+// ALYDAS-1153. And what was billed: each advisor call a message carries
+// (`advisor_calls` in pipeline.py), at its own model, and the calls Claude
+// Code billed but wrote only as a marker, read off its `cost-state` lines by
+// pipeline.py's `unwritten_calls` rule (ALYDAS-1107). For that the state also
+// keeps a small `bill` record (`billFrom` below): no line of a transcript,
+// only counters, model names, timestamps and bill totals.
 
 import { closeSync, fstatSync, openSync, readSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -101,7 +108,18 @@ export function baseModel(model, prices = PRICES) {
 export function priceMessage(model, usage, prices = PRICES) {
   const base = baseModel(model, prices);
   if (!Object.hasOwn(prices, base)) return null;
-  const price = longTier(base, usage, prices) ?? prices[base];
+  return priceAt(longTier(base, usage, prices) ?? prices[base], usage);
+}
+
+// ALYDAS-1153. Dollars for calls billed and never written, added up: the
+// table's row for the model and never its long-prompt tier, since the sum is
+// many calls and not one long prompt (pipeline.py, Gate 8 F2 of ALYDAS-1107).
+function priceShare(model, usage, prices) {
+  const base = baseModel(model, prices);
+  return Object.hasOwn(prices, base) ? priceAt(prices[base], usage) : null;
+}
+
+function priceAt(price, usage) {
   const split = usage?.cache_creation !== null && typeof usage?.cache_creation === 'object' ? usage.cache_creation : {};
   const hour = count(split.ephemeral_1h_input_tokens);
   const minutes = count(split.ephemeral_5m_input_tokens);
@@ -154,8 +172,10 @@ const EMPTY = Object.freeze({ tokens: 0, costUsd: 0, priced: 0, files: {} });
 // The count with its sums at nothing and its place in every file kept: a new
 // run in the same session counts from here on. Its unpriced models go with
 // the sums (no list is none, as in a state written before ALYDAS-697).
+// ALYDAS-1153: and its bill record, or the next bill line would find the
+// whole segment unwritten and add it again.
 export function restartUsage(usage) {
-  return { ...EMPTY, files: { ...(usage?.files ?? {}) } };
+  return { ...EMPTY, files: { ...(usage?.files ?? {}) }, ...(usage?.bill === undefined ? {} : { bill: usage.bill }) };
 }
 
 // A kept list of names, as the state file holds it, read back: names only,
@@ -183,43 +203,207 @@ function nameUnpriced(sums, model, prices) {
   if (sums.unpriced.length > UNPRICED_KEPT) sums.unpriced.shift();
 }
 
-// One transcript line's spend, added to `sums`, unless its message was
-// counted already. `ids` is the file's remembered ids, newest last.
-function addLine(text, sums, ids, prices) {
-  // Most lines are not an answer from the model, and are never parsed.
-  if (!text.includes('"usage"')) return;
-  let line;
-  try {
-    line = JSON.parse(text);
-  } catch {
-    return;
+// ---------- ALYDAS-1153: what was billed ----------
+//
+// The rule is `unwritten_calls` in pipeline.py, which reads a session whole;
+// here it runs a piece at a time with `bill` carried between hooks:
+//   seg      [[startTime, last total, { model: counters }], ...]: per segment
+//            (a resume writes a new startTime) its last bill total and its
+//            running count, everything written in it plus what was added
+//   written  { model: counters }: written since the last bill line
+//   marker   whether a compaction or an away recap was seen since
+//   ts       the main file's last timestamp, in ms, or null
+//   pending  [[ms, model, ...counters], ...]: helper calls read and not yet
+//            passed by a bill line, each with its own time
+//   start    a state from before the record: its first bill line starts it
+// Counters are input, cache write, cache read and output, in that order.
+const COUNTERS = ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens'];
+const BILL_COUNTERS = ['inputTokens', 'cacheCreationInputTokens', 'cacheReadInputTokens', 'outputTokens'];
+const MARKERS = ['compact_boundary', 'away_summary'];
+// The most helper calls kept waiting for a bill line, and of segments kept.
+// Past PENDING_MAX the oldest are counted as written now, before the next
+// bill line, as they most likely would be; the state stays small.
+export const PENDING_MAX = 2000;
+const SEGMENTS_KEPT = 20;
+
+const counters = (list) => (Array.isArray(list) && list.length === 4 ? list.map(count) : [0, 0, 0, 0]);
+const modelsOf = (table) => {
+  const out = {};
+  if (table !== null && typeof table === 'object' && !Array.isArray(table)) {
+    for (const [model, list] of Object.entries(table)) out[model] = counters(list);
   }
-  if (line?.type !== 'assistant') return;
-  const message = line.message;
-  const usage = message?.usage;
-  if (usage === null || typeof usage !== 'object') return;
-  const tokens = tokensOf(usage);
-  if (message.model === SYNTHETIC_MODEL && tokens === 0) return;
-  const id = message.id ?? line.requestId ?? line.uuid;
-  if (typeof id === 'string') {
-    if (ids.includes(id)) return;
-    ids.push(id);
-    if (ids.length > IDS_KEPT) ids.shift();
+  return out;
+};
+
+// The bill record as the state file holds it, read back, a copy: `previous`
+// is never changed. No record with files already read is a state from
+// before ALYDAS-1153, whose written counters are unknown.
+function billFrom(raw, read) {
+  if (raw === null || typeof raw !== 'object') {
+    return { seg: [], written: {}, marker: false, ts: null, pending: [], ...(read ? { start: true } : {}) };
   }
-  sums.tokens += tokens;
-  const cost = priceMessage(message.model, usage, prices);
+  const seg = (Array.isArray(raw.seg) ? raw.seg : [])
+    .filter((one) => Array.isArray(one) && typeof one[0] === 'string')
+    .map(([key, total, counted]) => [key, typeof total === 'number' ? total : null, modelsOf(counted)]);
+  const pending = (Array.isArray(raw.pending) ? raw.pending : [])
+    .filter((one) => Array.isArray(one) && typeof one[0] === 'number' && typeof one[1] === 'string')
+    .map(([ms, model, ...rest]) => [ms, model, ...counters(rest)]);
+  return {
+    seg,
+    written: modelsOf(raw.written),
+    marker: raw.marker === true,
+    ts: typeof raw.ts === 'number' && Number.isFinite(raw.ts) ? raw.ts : null,
+    pending,
+    ...(raw.start === true ? { start: true } : {}),
+  };
+}
+
+const stampOf = (value) => {
+  if (typeof value !== 'string' || value === '') return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+};
+
+function addTo(table, model, list) {
+  const acc = (table[model] ??= [0, 0, 0, 0]);
+  for (let i = 0; i < 4; i += 1) acc[i] += list[i];
+}
+
+// Every call one message paid for, as [model, usage]: the message, then each
+// advisor call it carries at the advisor's model (`priced_calls`). Claude Code
+// writes an advisor call only as an `iterations` entry, whose tokens the
+// message's own usage leaves out.
+function callsOf(model, usage) {
+  const calls = [[model, usage]];
+  if (Array.isArray(usage.iterations)) {
+    for (const it of usage.iterations) {
+      if (it !== null && typeof it === 'object' && it.type === 'advisor_message') calls.push([typeof it.model === 'string' ? it.model : '', it]);
+    }
+  }
+  return calls;
+}
+
+// One call's tokens and cost added to `sums`.
+function addCall(sums, model, usage, cost) {
+  sums.tokens += tokensOf(usage);
   if (cost !== null) {
     sums.costUsd += cost;
     sums.priced += 1;
   } else {
-    nameUnpriced(sums, message.model, prices);
+    nameUnpriced(sums, model, sums.prices);
   }
+}
+
+// One answer from the model on a transcript line, added to `sums` unless its
+// message was counted already: the calls it paid for, or null. `ids` is the
+// file's remembered ids, newest last.
+function addAnswer(line, sums, ids) {
+  if (line?.type !== 'assistant') return null;
+  const message = line.message;
+  const usage = message?.usage;
+  if (usage === null || typeof usage !== 'object') return null;
+  if (message.model === SYNTHETIC_MODEL && tokensOf(usage) === 0) return null;
+  const id = message.id ?? line.requestId ?? line.uuid;
+  if (typeof id === 'string') {
+    if (ids.includes(id)) return null;
+    ids.push(id);
+    if (ids.length > IDS_KEPT) ids.shift();
+  }
+  const calls = callsOf(message.model, usage);
+  for (const [model, u] of calls) addCall(sums, model, u, priceMessage(model, u, sums.prices));
+  return calls;
+}
+
+const parse = (text) => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+};
+
+// A line of a helper's transcript: its spend, and its calls kept waiting for
+// a bill line with the line's own time. A call with no time is never in the
+// rule's written counters (`read_session` keeps only stamped messages).
+function helperLine(text, sums, ids, bill) {
+  // Most lines are not an answer from the model, and are never parsed.
+  if (!text.includes('"usage"')) return;
+  const line = parse(text);
+  const calls = addAnswer(line, sums, ids);
+  const ms = stampOf(line?.timestamp);
+  if (calls === null || ms === null) return;
+  for (const [model, u] of calls) bill.pending.push([ms, baseModel(model, sums.prices), ...COUNTERS.map((c) => count(u[c]))]);
+}
+
+// A line of the session's own transcript: its spend, and the bill's
+// bookkeeping, in the order `unwritten_calls` reads it.
+function mainLine(text, sums, ids, bill) {
+  if (!text.includes('"timestamp"') && !text.includes('"usage"') && !text.includes('"cost-state"')) return;
+  const line = parse(text);
+  if (line === null || typeof line !== 'object') return;
+  const ms = stampOf(line.timestamp);
+  if (ms !== null) bill.ts = ms;
+  if (line.type === 'assistant') {
+    const calls = addAnswer(line, sums, ids);
+    for (const [model, u] of calls ?? []) addTo(bill.written, baseModel(model, sums.prices), COUNTERS.map((c) => count(u[c])));
+  } else if (line.type === 'system' && MARKERS.includes(line.subtype) && ms !== null) {
+    bill.marker = true;
+  } else if (line.type === 'cost-state' && bill.ts !== null) {
+    billed(line, sums, bill);
+  }
+}
+
+// A `cost-state` line: what it billed beyond what its segment has counted,
+// added when a marker was seen since the last one.
+function billed(line, sums, bill) {
+  const key = String(line.startTime ?? null);
+  const total = typeof line.totalCostUSD === 'number' ? line.totalCostUSD : null;
+  let seg = bill.seg.find((one) => one[0] === key);
+  // A line that repeats its segment's total is the same bill written again.
+  if (seg !== undefined && seg[1] === total) return;
+  // Helper calls made by the time of this line are written in its window.
+  const later = [];
+  for (const call of bill.pending) {
+    if (call[0] <= bill.ts) addTo(bill.written, call[1], call.slice(2));
+    else later.push(call);
+  }
+  bill.pending = later;
+  if (seg === undefined) {
+    seg = [key, total, {}];
+    bill.seg.push(seg);
+    if (bill.seg.length > SEGMENTS_KEPT) bill.seg.shift();
+  }
+  seg[1] = total;
+  const bills = {};
+  const usage = line.modelUsage;
+  if (usage !== null && typeof usage === 'object') {
+    for (const [model, mu] of Object.entries(usage)) addTo(bills, baseModel(model, sums.prices), BILL_COUNTERS.map((k) => count(mu?.[k])));
+  }
+  const counted = seg[2];
+  if (bill.start) {
+    // A state from before the record: what its segment counted is unknown,
+    // so the record starts here and this window adds nothing.
+    for (const [model, list] of Object.entries(bills)) counted[model] = [...list];
+    delete bill.start;
+  } else {
+    for (const [model, list] of Object.entries(bill.written)) addTo(counted, model, list);
+    for (const [model, list] of Object.entries(bills)) {
+      const have = (counted[model] ??= [0, 0, 0, 0]);
+      const gap = list.map((v, i) => Math.max(0, v - have[i]));
+      for (let i = 0; i < 4; i += 1) have[i] = Math.max(have[i], list[i]);
+      if (!bill.marker || !gap.some((v) => v > 0)) continue;
+      const share = Object.fromEntries(COUNTERS.map((c, i) => [c, gap[i]]));
+      addCall(sums, model, share, priceShare(model, share, sums.prices));
+    }
+  }
+  bill.written = {};
+  bill.marker = false;
 }
 
 // Reads what `path` gained since `place` (`{ at, ids }`) into `sums`, whole
 // lines only, and answers the new place. A file that is not there, or shrank,
 // is left where it was.
-function readFrom(path, place, sums, prices) {
+function readFrom(path, place, sums, bill, eachLine) {
   const from = Number.isInteger(place?.at) && place.at >= 0 ? place.at : 0;
   const ids = Array.isArray(place?.ids) ? place.ids.filter((id) => typeof id === 'string').slice(-IDS_KEPT) : [];
   let file;
@@ -237,7 +421,7 @@ function readFrom(path, place, sums, prices) {
     // No whole line yet. A single line longer than the window is stepped
     // over, so the count is never stuck behind it.
     if (end === -1) return { at: read === READ_MAX_BYTES ? from + read : from, ids };
-    for (const text of buffer.toString('utf8', 0, end).split('\n')) addLine(text, sums, ids, prices);
+    for (const text of buffer.toString('utf8', 0, end).split('\n')) eachLine(text, sums, ids, bill);
     return { at: from + end + 1, ids };
   } finally {
     closeSync(file);
@@ -252,6 +436,7 @@ function readFrom(path, place, sums, prices) {
 // ALYDAS-861, S9: `prices` is the table the new lines are priced by
 // (`withDeskPrices`), `PRICES` when none is given. Only lines read now use
 // it: the sums already made stay as they were.
+// ALYDAS-1153: and `bill`, the record the billed calls are read by.
 export function readUsage(transcriptPath, previous, prices = PRICES) {
   const before = previous !== null && typeof previous === 'object' ? previous : EMPTY;
   const sums = {
@@ -259,11 +444,19 @@ export function readUsage(transcriptPath, previous, prices = PRICES) {
     costUsd: count(before.costUsd),
     priced: count(before.priced),
     unpriced: unpricedOf(before.unpriced),
+    prices,
   };
   const places = before.files !== null && typeof before.files === 'object' ? before.files : {};
   const files = {};
-  if (typeof transcriptPath !== 'string' || !transcriptPath.endsWith('.jsonl')) return { ...sums, files: { ...places } };
-  files[''] = readFrom(transcriptPath, places[''], sums, prices);
+  const done = (bill) => {
+    delete sums.prices;
+    return bill === undefined ? { ...sums, files } : { ...sums, files, bill };
+  };
+  if (typeof transcriptPath !== 'string' || !transcriptPath.endsWith('.jsonl')) {
+    Object.assign(files, places);
+    return done(before.bill);
+  }
+  const bill = billFrom(before.bill, Object.keys(places).length > 0);
   const folder = join(transcriptPath.slice(0, -'.jsonl'.length), 'subagents');
   let names = [];
   try {
@@ -275,10 +468,21 @@ export function readUsage(transcriptPath, previous, prices = PRICES) {
   // whose earlier lines were counted.
   const followed = names.filter((name) => Object.hasOwn(places, name));
   const fresh = names.filter((name) => !Object.hasOwn(places, name));
+  // ALYDAS-1153: the helpers before the session's own file, so a helper call
+  // made before a bill line is waiting when the line is read, whole or in
+  // pieces, as `unwritten_calls` files it by its own time.
   for (const name of [...followed, ...fresh].slice(0, SUBAGENTS_MAX)) {
-    files[name] = readFrom(join(folder, name), places[name], sums, prices);
+    files[name] = readFrom(join(folder, name), places[name], sums, bill, helperLine);
   }
-  return { ...sums, files };
+  files[''] = readFrom(transcriptPath, places[''], sums, bill, mainLine);
+  // Bounded only now: a whole read holds every helper call before any bill
+  // line. The oldest by their own time go first.
+  if (bill.pending.length > PENDING_MAX) bill.pending.sort((a, b) => a[0] - b[0]);
+  while (bill.pending.length > PENDING_MAX) {
+    const [, model, ...list] = bill.pending.shift();
+    addTo(bill.written, model, list);
+  }
+  return done(bill);
 }
 
 // What a beat says of a count: `{ tokens, costUsd }`, each within the desk's

@@ -18,6 +18,8 @@ export const PRICES: Readonly<Record<string, readonly number[]>>;
 export const LONG_PRICES: Readonly<Record<string, readonly [number, readonly number[]]>>;
 export const READ_MAX_BYTES: number;
 export const SUBAGENTS_MAX: number;
+// ALYDAS-1153. The most helper calls kept waiting for a bill line.
+export const PENDING_MAX: number;
 export const TOKENS_MAX: number;
 export const COST_MAX: number;
 export const UNPRICED_KEPT: number;
