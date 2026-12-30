@@ -3204,6 +3204,11 @@ def compute_usage(run, events, desk=None):
         return max(ended, key=lambda n: spans[n][1]) if ended else None
 
     placed = {}  # (session, helper id) -> {"home": phase, phase: [(model, usage)]}
+    # ALYDAS-1154. Sessions that spent outside the run: a helper this run does
+    # not take, or (below) a main message or unwritten share no phase counted.
+    # Marked by the loops that count, so what is marked and what is counted
+    # cannot disagree.
+    outside = set()
     for s in sessions:
         for ag in data[s][1]:
             # M2 (Sachit, 2026-12-26): a helper counts for the run whose window
@@ -3212,6 +3217,7 @@ def compute_usage(run, events, desk=None):
             joined = ag["stamped"]
             home = phase_of(joined)
             if home is None or not (spans[home][0] <= joined <= spans[home][1]):
+                outside.add(s)
                 continue
             parts = placed.setdefault((s, ag["id"]), {"home": home})
             for ts, am, au in ag["messages"]:
@@ -3224,6 +3230,7 @@ def compute_usage(run, events, desk=None):
     # cost unknown, for its phase and for the run: a partial is not shown as a
     # lower bound, because the desk prints whatever number it is sent as the cost.
     run_priced = run_unpriced = 0; unpriced_models = set()
+    counted = {s: set() for s in sessions}  # ALYDAS-1154: ("m" | "u", index) a phase counted
     for p in run["phases"]:
         w = windows.get(p["n"])
         if not w:
@@ -3238,8 +3245,9 @@ def compute_usage(run, events, desk=None):
             msgs, agents, cost, turns = data[s]
             pt["active_s"] += working_seconds(turns, start, end)
             rates = rates_by_session[s]
-            for ts, model, u in msgs:
+            for i, (ts, model, u) in enumerate(msgs):
                 if start <= ts <= end:
+                    counted[s].add(("m", i))
                     if model:
                         base = base_model(model, desk)
                         main_out[base] = main_out.get(base, 0) + (u.get("output_tokens", 0) or 0)
@@ -3253,8 +3261,9 @@ def compute_usage(run, events, desk=None):
                             unpriced += 1; unpriced_models.add(cm)
                         else:
                             pt["cost_usd"] += c; priced += 1
-            for ts, model, u in unwritten[s]:  # ALYDAS-1107
+            for i, (ts, model, u) in enumerate(unwritten[s]):  # ALYDAS-1107
                 if start <= ts <= end:
+                    counted[s].add(("u", i))
                     add_usage(pt["tokens"], u)
                     # Gate 8, F2. A share is many calls added up, not one long
                     # prompt, so it takes the session's own rate for its model
@@ -3307,6 +3316,9 @@ def compute_usage(run, events, desk=None):
         if pt.get("unwritten_usd"):
             total["unwritten_usd"] = total.get("unwritten_usd", 0.0) + pt["unwritten_usd"]
     total["cost_known"] = run_priced > 0 and run_unpriced == 0
+    for s in sessions:
+        if len(counted[s]) < len(data[s][0]) + len(unwritten[s]):
+            outside.add(s)
     # session-level facts straight from cost-state, when present
     api = 0; sess_cost = 0.0; any_cost = False
     for s in sessions:
@@ -3321,11 +3333,13 @@ def compute_usage(run, events, desk=None):
     # sessions have a total, so a run still going in a second session would
     # otherwise send a part as if it were the whole. And a total is not the
     # bill when Claude Code says a model's cost was unknown to it, or when the
-    # session carried on past the line. The declared limit: a total is the
-    # whole session's, so a session that did other work before the run began
-    # counts that too.
+    # session carried on past the line. ALYDAS-1154: and a total is the whole
+    # session's, so it is the run's only when the session spent nothing
+    # outside the run's windows (`outside`); a session holding another run or
+    # other work would otherwise send everyone's spend as this run's.
     total["session_cost_exact"] = bool(sessions) and all(
-        data[s][2] is not None
+        s not in outside
+        and data[s][2] is not None
         and not data[s][2].get("hasUnknownModelCost")
         and not data[s][2].get("_spent_after")
         and isinstance(data[s][2].get("totalCostUSD"), (int, float))
@@ -5344,8 +5358,9 @@ def plain(value, field):
 
 def beat_cost(run):
     """S3. (cost, exact) for the beat: Claude Code's own session total and True
-    when it covers the run (`session_cost_exact`), else the computed figure and
-    False, which the desk reads as "at least". (None, None) when unknown."""
+    when it covers this run and nothing else (`session_cost_exact`, ALYDAS-1154),
+    else the computed figure and False, which the desk reads as "at least".
+    (None, None) when unknown."""
     t = run.get("telemetry") or {}
     total = t.get("session_cost_usd")
     if t.get("session_cost_exact") and isinstance(total, (int, float)) and not isinstance(total, bool):

@@ -209,8 +209,10 @@ smaller number. The transcripts do not carry every call Claude Code bills, so
 the priced total runs below the session's own figure (16 to 33 percent on
 three sessions, ALYDAS-135 S4); the strip shows both. The desk is sent
 Claude Code's own total, marked exact, once every session the run spans has
-written one (and none says a model's cost was unknown, and no session went on
-past its line). A resumed session writes a new line for the resumed part only,
+written one (and none says a model's cost was unknown, no session went on
+past its line, and no session spent anything outside the run's phase windows:
+a session that held another run, or any other work, would send everyone's
+spend as this run's, ALYDAS-1154). A resumed session writes a new line for the resumed part only,
 under a new `startTime`, so a session's total is the last line of each
 `startTime` added up; until then it is sent the priced total marked not exact, and
 shows it as "at least". Before a beat, a ledger over 192 KB serialized is
